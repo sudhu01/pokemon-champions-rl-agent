@@ -27,3 +27,28 @@ class RandomDoublesPlayer(Player):
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         assert isinstance(battle, DoubleBattle), "Champions VGC is a doubles format"
         return self.choose_random_doubles_move(battle)
+
+
+def fix_locked_moves(battle: DoubleBattle, message: str) -> str:
+    """Send locked moves (Outrage, Uproar, recharge...) as `move 1`.
+
+    poke-env names moves by id. For a locked move the request carries no target type,
+    so Showdown parses a named move as single-target and rejects it with "needs a
+    target". The slot index form is what Showdown's own client sends.
+    """
+    active = (battle.last_request or {}).get("active")
+    if not active or not message.startswith("/choose "):
+        return message
+    parts = message[len("/choose "):].split(", ")
+    for i, slot in enumerate(active[: len(parts)]):
+        moves = slot.get("moves", [])
+        if len(moves) == 1 and "target" not in moves[0] and parts[i].startswith("move "):
+            parts[i] = "move 1"
+    return "/choose " + ", ".join(parts)
+
+
+def random_policy(battle: DoubleBattle) -> str:
+    """Policy form of RandomDoublesPlayer, for the direct simulator bridge."""
+    if battle.teampreview:
+        return random_bring_four(battle)
+    return fix_locked_moves(battle, Player.choose_random_doubles_move(battle).message)
