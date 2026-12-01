@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import random
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 from champions_rl.config import FORMAT_ID
 from champions_rl.dex import install_champions_dex
@@ -125,12 +125,16 @@ class SelfPlayEnv:
         seed: int = 0,
         format_id: str = FORMAT_ID,
         id_prefix: str = "b",
+        seeds: Optional[Iterable[str]] = None,
     ):
         """
         teams: returns (p1 packed team, p2 packed team) for each new battle.
         max_battles: stop starting new battles after this many (None: run forever).
         teampreview: "random" (uniform over the 90 picks, inside the env), "agent"
             (returned as TEAMPREVIEW decisions), or a function view -> 90-way index.
+        seeds: simulator seeds for the battles in start order (default: drawn from `seed`).
+            With `teams` and a `teampreview` function that are fixed too, this replays
+            the same battles, which is what the evaluation suite relies on.
         """
         install_champions_dex()
         self.lanes = [_Lane(w) for w in ([workers] if isinstance(workers, SimWorker) else workers)]
@@ -141,6 +145,7 @@ class SelfPlayEnv:
         self.format_id = format_id
         self.id_prefix = id_prefix
         self.rng = random.Random(seed)
+        self._seeds: Optional[Iterator[str]] = iter(seeds) if seeds is not None else None
         self.started = 0
         self.stats = {"decisions": 0, "auto": 0, "invalid": 0, "unavailable": 0, "parse_failures": 0,
                       "finished": 0}
@@ -224,7 +229,8 @@ class SelfPlayEnv:
     def _top_up(self, lane: _Lane) -> None:
         while len(lane.live) < self.battles_per_worker and (
                 self.max_battles is None or self.started < self.max_battles):
-            battle = _Battle(f"{self.id_prefix}{self.started}", random_seed(self.rng), self.format_id)
+            battle_seed = next(self._seeds) if self._seeds is not None else random_seed(self.rng)
+            battle = _Battle(f"{self.id_prefix}{self.started}", battle_seed, self.format_id)
             self.started += 1
             lane.live[battle.id] = battle
             p1, p2 = self.teams()

@@ -16,11 +16,14 @@ showdown_tools/      Node scripts that call Showdown's simulator directly
   bench_sim.js         raw simulator throughput (no Python, no websockets)
   sim_worker.js        many battles in one Node process, driven over stdin/stdout JSON
   replay_check.js      replays bridge battles through Showdown's stock BattleStream
+  damage_oracle.js     reference damage numbers from Showdown's engine (checks the baselines)
 src/champions_rl/
   config.py            format ID, paths, server port (CHAMPIONS_FORMAT / SHOWDOWN_DIR env vars)
   dex.py               makes poke-env use the exported Champions data
   teams.py             team pool for self-play
-  players.py           baseline players (random)
+  players.py           random player for poke-env over websockets (smoke test)
+  baselines/           evaluation baselines: random, max-damage, heuristic + damage estimate
+  eval.py              fixed evaluation suite, seat-swapped matches, round robin
   sim/                 direct simulator bridge: Node workers + poke-env state tracking
   env/                 self-play env, action space + masks, observation encoders
 scripts/
@@ -29,6 +32,7 @@ scripts/
   smoke_test.py        random-vs-random end-to-end check over websockets
   bench_bridge.py      bridge throughput against number of processes/workers
   bench_env.py         self-play env throughput, with and without the encoders
+  eval_baselines.py    round robin between the baselines on the evaluation suite
 tests/
 ```
 
@@ -99,6 +103,34 @@ while True:
 - **Static tables** (`env/vocab.py`). Ids come from the dex export in sorted order. `Vocab.fingerprint` changes whenever any id does, so store it with checkpoints. `build_static_tables` gives per-species features (types, base stats) and per-move features (type, power, accuracy, priority, target, flags) for the network to look up. That keeps per-decision encoding small.
 
 Checks (`tests/test_env.py`). Unit tests run the masks and choice strings against hand-written requests: locked moves, fainted slots, trapping, double forced switches, and ally targets from either slot. In 200 uniformly random battles, team preview included, the env must send 0 illegal choices. A 1,000-battle run also sent none. "[Unavailable choice]" rejections are counted separately: Showdown sends them when a disable the player couldn't see (Imprison, a hidden Disable) blocks a move, and it follows up with a corrected request. A second test checks every actor observation against the opponent's own view. At most 4 opponents are revealed, unseen ones carry nothing beyond their species, and revealed moves and items are real. Forme ids on the field match the owner's request.
+
+## Baselines and evaluation
+
+Training progress is measured against fixed opponents on a fixed set of battles.
+
+**Baselines** (`champions_rl.baselines`). Each one is a batched env policy (`List[Decision] -> List[Action]`), the same interface the trained model will have. They see only what the player can see: our own request and the public battle state.
+
+- `random`: uniform over legal actions.
+- `maxdamage`: each slot uses the move and target with the highest expected damage on the foes, minus damage to its ally. It Mega Evolves when it can. On a forced switch it brings in the bench Pokémon with the best matchup.
+- `heuristic`: scores both slots together. Damage on each foe counts up to the HP it has left, plus a KO bonus, weighted toward the foe that threatens us more, so the two slots focus fire without overkill. Spread moves count every target they hit, and friendly fire counts against them. It also uses Fake Out on a Pokémon's first turn, uses Protect when a slot is threatened (never twice in a row), and sets Tailwind or Trick Room when that flips the speed order. It switches out when the bench Pokémon would take much less damage. Foes are assumed to aim mostly at whichever of our Pokémon they hurt most. A foe that is flinched, or KO'd before it moves, deals no damage that turn.
+
+Randomness is seeded per decision (policy seed, battle, side, request id), so a baseline's choices don't depend on which other battles share its batch.
+
+**Damage estimate** (`baselines/damage.py`). It follows Showdown's level-50 formula with STAB, type effectiveness, spread reduction, weather, terrain, screens, burn, stat stages, common items and abilities (immunities included), multi-hit moves, variable-power moves and accuracy. Opponent stats come from base stats with an even Stat Point spread (Champions: base + 20 + SP at level 50; HP base + 75 + SP). An unrevealed ability counts in proportion to the abilities the species can have. Checked against Showdown's own `getDamage` (`showdown_tools/damage_oracle.js`) on ~5,000 cases from random teams with exact stats, the median error is 1.5% and 98% of cases fall within 15%. The remaining misses are reactive moves (Counter, Fling), which are scored as 0.
+
+**Evaluation suite** (`champions_rl.eval`). `EvalSuite.build(teams, n, seed)` fixes n matchups. Each fixes both teams, the simulator seed and both sides' team-preview picks (uniformly random, as in battle-model training). `evaluate(suite, A, B, workers)` plays every matchup twice, with A in each seat, so team strength and seat bias cancel. The 95% interval treats the two games of a matchup as one sample. `fingerprint()` hashes the suite, so results can be tied to it. With deterministic players the whole evaluation replays exactly, whatever the worker count.
+
+`uv run python scripts/eval_baselines.py --matchups 500 --workers 3` (500 matchups = 1,000 games per pairing; results go to `runs/eval/`):
+
+| Pairing (random teams, Reg M-C) | First player's score | Games | Wall time |
+|---|---|---|---|
+| random vs maxdamage | 3.2% ± 1.1 | 1,000 | 29 s |
+| random vs heuristic | 2.9% ± 1.0 | 1,000 | 39 s |
+| maxdamage vs heuristic | 49.1% ± 2.2 | 1,000 | 46 s |
+
+Both damage players beat random ~97% of the time. On random teams the heuristic is no better than max-damage: battles last ~8 turns, random sets rarely carry Fake Out or speed control, and about three quarters of the seat-swapped matchups split 1-1, so the team decides. Tuning didn't change that. Ablations of the KO bonus, the Protect and switch logic, foe-aim prediction and threat weighting all stayed within ±2 points of 50%. Expect the heuristic's doubles logic to matter more once real teams are in the pool (step 5). In battles with the heuristic's team drawn from random teams that carry Fake Out, Protect or Tailwind, Showdown's logs show 21/21 Fake Outs and 232/233 Protects succeeding.
+
+Checks (`tests/test_baselines.py`): the damage estimate against the Showdown oracle (median error < 3%, > 90% within 15%), hand-checked cases (Levitate, 4× vs ½×, spread, Champions stat formula, Mega-Z formes), no illegal choices and > 85% wins against random for both damage players, and an identical replay of the suite with a different worker count and concurrency.
 
 ## Switching regulation
 
