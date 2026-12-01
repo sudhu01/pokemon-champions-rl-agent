@@ -5,8 +5,10 @@ from champions_rl.sim.bridge import (
     BridgeBattle,
     Policy,
     RunStats,
+    TrackedBattle,
     feed_protocol,
     run_battles,
+    to_id,
     to_sim_choice,
 )
 from champions_rl.sim.worker import SimWorker, SimWorkerError
@@ -18,7 +20,9 @@ __all__ = [
     "RunStats",
     "SimWorker",
     "SimWorkerError",
+    "TrackedBattle",
     "feed_protocol",
     "run_battles",
+    "to_id",
     "to_sim_choice",
 ]

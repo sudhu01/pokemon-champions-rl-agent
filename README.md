@@ -22,11 +22,13 @@ src/champions_rl/
   teams.py             team pool for self-play
   players.py           baseline players (random)
   sim/                 direct simulator bridge: Node workers + poke-env state tracking
+  env/                 self-play env, action space + masks, observation encoders
 scripts/
   setup_showdown.ps1   clone/build Showdown and export the dex
   start_showdown.ps1   run a local server (watch at http://localhost:8000)
   smoke_test.py        random-vs-random end-to-end check over websockets
   bench_bridge.py      bridge throughput against number of processes/workers
+  bench_env.py         self-play env throughput, with and without the encoders
 tests/
 ```
 
@@ -72,6 +74,32 @@ Fixes the bridge applies on top of poke-env:
 - poke-env names moves by id, which Showdown rejects for locked moves (Outrage, recharge) in doubles. `players.fix_locked_moves` sends them by slot instead.
 - Showdown's own `inputLog` names locked moves without targets, so doubles battles that include one can't be replayed from it. The worker records the choice strings it accepted and replays those.
 
+## Self-play environment
+
+`champions_rl.env` turns the bridge into a two-agent environment for training. Both sides are agents. The env runs many battles across several workers and hands out *decisions*, one for each (battle, side) that owes Showdown a choice:
+
+```python
+from champions_rl.env import ObsEncoder, SelfPlayEnv
+
+env = SelfPlayEnv([SimWorker(), SimWorker()], pick_two_teams, battles_per_worker=16)
+encoder = ObsEncoder()
+while True:
+    batch = env.recv()                     # decisions from one worker, plus battles that ended
+    obs = encoder.encode_batch(batch.decisions)
+    env.send(batch, policy(obs, batch))    # one (slot 1, slot 2) action pair per decision
+```
+
+`recv`/`send` work one worker at a time, in the style of EnvPool. While Python encodes and runs the policy on one worker's batch, the other workers keep simulating. `run_policies(env, {"p1": f, "p2": g})` plays a fixed number of battles between two batched policies.
+
+- **Requests.** Move requests and forced switches (after a faint, U-turn, Eject Button) become decisions. `wait` requests are skipped. Team preview is picked uniformly at random inside the env, since the battle model trains on random selections. `teampreview="agent"` returns it as a 90-way decision instead.
+- **Actions** (`env/actions.py`). Each active slot picks one of 27 actions: move (4) × target (foe a, foe b, our other slot) × Mega flag, a switch to one of the 2 bench Pokémon, or pass. Moves that take no target (spread, self, field, locked moves) use the first target only. Slot 2 is picked after slot 1 under `joint_mask2`: the same bench Pokémon can't come in twice, only one Pokémon Mega Evolves, and in a forced switch with one replacement for two empty slots exactly one slot passes. Team preview is one categorical over 90 picks (which 4 × which 2 lead).
+- **Masks** come from the request JSON, not poke-env's `valid_orders`, and moves are sent by slot index (`move 2 1 mega`). If a Pokémon's only usable move targets an empty ally slot (Helping Hand after the ally fainted), that move is allowed, since Showdown accepts it and the move just fails.
+- **Actor observation** (`env/encoder.py`), only what the player can see. There are 10 rows: our 4 in request order, then the opponent's 6 in team-preview order. Unseen opponents carry only their species. Each row has 7 ids (species, item, ability, 4 moves) and 110 features: HP, status, boosts, slot, PP, disabled moves, volatile effects, Protect count and more. A 79-feature `field` vector covers weather, terrain, rooms, both sides' conditions with turn counts, the turn number and the request type. The species id is the *current* forme (Megas, Aegislash-Blade), which poke-env doesn't track for the opponent. `TrackedBattle` follows it from the protocol, and it also fixes poke-env's weather clock, which resets on every upkeep line.
+- **Critic input.** The actor observation plus the opponent's 4 as the opponent's own request describes them (exact HP, stats, items, all moves). Both views live in the same process, so this costs no extra simulator output.
+- **Static tables** (`env/vocab.py`). Ids come from the dex export in sorted order. `Vocab.fingerprint` changes whenever any id does, so store it with checkpoints. `build_static_tables` gives per-species features (types, base stats) and per-move features (type, power, accuracy, priority, target, flags) for the network to look up. That keeps per-decision encoding small.
+
+Checks (`tests/test_env.py`). Unit tests run the masks and choice strings against hand-written requests: locked moves, fainted slots, trapping, double forced switches, and ally targets from either slot. In 200 uniformly random battles, team preview included, the env must send 0 illegal choices. A 1,000-battle run also sent none. "[Unavailable choice]" rejections are counted separately: Showdown sends them when a disable the player couldn't see (Imprison, a hidden Disable) blocks a move, and it follows up with a corrected request. A second test checks every actor observation against the opponent's own view. At most 4 opponents are revealed, unseen ones carry nothing beyond their species, and revealed moves and items are real. Forme ids on the field match the owner's request.
+
 ## Switching regulation
 
 Every regulation-specific setting depends on the format ID. To move to a new regulation, for example M-D once Showdown adds it:
@@ -93,6 +121,8 @@ $env:CHAMPIONS_FORMAT = "gen9championsvgc2026regmd"
 | Bridge, 1 Python process × 1 worker | ~13.5 | ~217 |
 | Bridge, 1 Python process × 2 workers | ~20.6 | ~334 |
 | Bridge, 3 Python processes × 3 workers | ~36 | ~590 |
+| Self-play env, 1 Python process × 2 workers, masked random play, actor + critic encoding | ~19–21 | ~350–390 |
+| Self-play env, 1 Python process × 3 workers, same | ~24–27 | ~420–480 |
 
 `uv run python scripts/bench_bridge.py --procs 1 2 3 4 --workers 3 --battles 300`:
 
@@ -104,5 +134,7 @@ $env:CHAMPIONS_FORMAT = "gen9championsvgc2026regmd"
 | 4 × 3 | 35.9 | 3.0 |
 
 One bridge process with 2 workers beats a single raw-simulator core, and the whole laptop reaches ~75–80% of its raw-simulator ceiling. Per-worker rates fall as processes are added because the 6 physical cores are shared through SMT and the clock drops under load, which also happens to the raw simulator. In the Node worker, ~83% of the time is spent in Showdown's battle engine itself (event-handler lookup), so the worker has little overhead left to remove.
+
+The env's masks are cheaper than poke-env's random orders, so one env process runs slightly faster than the bare bridge. `scripts/bench_env.py` times the encoders on their own. Encoding a decision for both actor and critic costs ~135 µs with the machine otherwise idle, and ~200–250 µs when Node workers share the cores. That's 15–25% of one process's wall time, so it's the first place to look if training profiles show Python as the limit. A battle has ~38 decisions (both sides), so encoding adds ~5–10 ms per battle.
 
 For sizing the training machine at random play: a Node worker that never waits simulates ~18 battles/s (~55 ms per battle), and one Python process saturates at ~21 battles/s (poke-env parsing plus the random policy, ~45 ms per battle). Feature encoding and network inference will add to the Python side, so plan on more Python processes than this ratio suggests.

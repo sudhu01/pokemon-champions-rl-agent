@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
@@ -26,6 +27,26 @@ from champions_rl.dex import install_champions_dex
 from champions_rl.sim.worker import SimWorker
 
 Policy = Callable[[DoubleBattle], str]
+
+
+class TrackedBattle(DoubleBattle):
+    """A poke-env `DoubleBattle` plus the state poke-env loses, kept up by `feed_protocol`.
+
+    - `formes`: current species id of every Pokémon seen, keyed like poke-env's team
+      dicts ("p2: Garchomp"). poke-env keeps an opponent's `species` at the base forme
+      after Mega Evolution and forme changes; this follows `switch`/`detailschange`/
+      `-formechange` instead.
+    - `weather_start`: turn the current weather began. poke-env restarts its weather
+      clock on every `[upkeep]` line, so its own start turn is always the current turn.
+    - `preview_rows`: the observation encoder's cache of which team-preview row each
+      seen opponent Pokémon belongs to.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.formes: Dict[str, str] = {}
+        self.weather_start: int = 0
+        self.preview_rows: Dict[str, int] = {}
 
 SIDES = ("p1", "p2")
 # Same set poke-env's Player skips, plus the open-team-sheet button the sim emits.
@@ -70,6 +91,8 @@ def feed_protocol(battle: DoubleBattle, text: str) -> FeedResult:
         elif tag == "-mega":
             _handle_mega(battle, msg)
         else:
+            if isinstance(battle, TrackedBattle):
+                _track(battle, tag, msg)
             if tag == "move" and msg[-1] in _ROUND_TAGS:
                 # Round pulls the partner's own Round forward in the turn order and tags
                 # it "[from] move: Round". poke-env reads that as a called move (like
@@ -83,6 +106,26 @@ def feed_protocol(battle: DoubleBattle, text: str) -> FeedResult:
                 _logger.warning("poke-env failed to parse %r in %s", line, battle.battle_tag,
                                 exc_info=_logger.isEnabledFor(logging.DEBUG))
     return result
+
+
+_FORME_TAGS = {"switch", "drag", "replace", "detailschange"}
+
+
+def _track(battle: TrackedBattle, tag: str, msg: List[str]) -> None:
+    if tag in _FORME_TAGS and len(msg) > 3:
+        battle.formes[msg[2][:2] + msg[2][3:]] = to_id(msg[3].split(",", 1)[0])
+    elif tag == "-formechange" and len(msg) > 3:
+        battle.formes[msg[2][:2] + msg[2][3:]] = to_id(msg[3])
+    elif tag == "-weather" and "[upkeep]" not in msg:
+        battle.weather_start = battle.turn
+
+
+def to_id(text: str) -> str:
+    """Showdown's toID: lowercase, letters and digits only."""
+    return _NON_ID.sub("", text.lower())
+
+
+_NON_ID = re.compile(r"[^a-z0-9]")
 
 
 def _handle_mega(battle: DoubleBattle, msg: List[str]) -> None:
@@ -124,7 +167,7 @@ class BattleResult:
     turns: int
     invalid_choices: Dict[str, int]
     parse_failures: int
-    battles: Optional[Dict[str, DoubleBattle]] = None  # kept when keep_battles=True
+    battles: Optional[Dict[str, TrackedBattle]] = None  # kept when keep_battles=True
     inputlog: Optional[List[str]] = None  # kept when export_logs=True (seed, teams, choices)
     log: Optional[List[str]] = None  # omniscient protocol log, kept when export_logs=True
 
@@ -138,8 +181,8 @@ class BridgeBattle:
         self.format_id = format_id
         self.policies = policies
         self.names = {side: f"bridge-{side}" for side in SIDES}
-        self.views: Dict[str, DoubleBattle] = {
-            side: DoubleBattle(
+        self.views: Dict[str, TrackedBattle] = {
+            side: TrackedBattle(
                 battle_tag=f"battle-{format_id}-{battle_id}",
                 username=self.names[side],
                 logger=_logger,
