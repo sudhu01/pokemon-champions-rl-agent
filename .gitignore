@@ -1,0 +1,38 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Node (Showdown itself lives outside the repo; this guards against accidental installs)
+node_modules/
+
+# Generated data (rebuild with scripts/setup_showdown.ps1 and showdown_tools/random_team.js)
+data/dex/
+data/teams/
+data/replays/
+
+# Training outputs
+runs/
+checkpoints/
+wandb/
+*.pt
+*.ckpt
+*.log
+
+# Secrets / local config
+.env
+.env.*
+*.pem
+*.key
+.aws/
+.claude/
+handoff.md
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,0 +1,6 @@
+{
+  "name": "champions-rl-showdown-tools",
+  "private": true,
+  "type": "commonjs",
+  "description": "Node helpers that call the Pokémon Showdown simulator directly"
+}
