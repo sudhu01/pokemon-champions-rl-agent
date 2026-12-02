@@ -171,3 +171,56 @@ def test_league_keeps_evicted_snapshot_while_in_use(net):
     assert league.policy(0) is in_use  # still playable until its battles end
     league.prune(set())
     assert 0 not in league.policies
+
+
+@needs_sim
+def test_baseline_opponents_are_played_and_scored(tmp_path):
+    logging.disable(logging.WARNING)
+    cfg = TrainConfig(run_dir=str(tmp_path / "run"), teams=str(POOL), workers=2, battles_per_worker=8,
+                      rollout_steps=300, total_updates=1, eval_every=0, eval_matchups=20, checkpoint_every=0,
+                      league_prob=0.0, baseline_probs={"heuristic": 0.5, "maxdamage": 0.5}, update_threads=2,
+                      ppo={"minibatch": 128, "epochs": 1})
+    trainer = Trainer(cfg)
+    kinds = {trainer._controllers(f"b{i}")["kind"] for i in range(50)}
+    assert kinds == {"heuristic", "maxdamage"}  # probabilities sum to 1: no mirror games
+    trainer.controllers.clear()
+    trainer.train()
+    import json
+    row = json.loads((tmp_path / "run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert "heuristic_score" in row or "maxdamage_score" in row
+
+
+def test_entropy_and_shaping_schedules(tmp_path):
+    cfg = TrainConfig(run_dir=str(tmp_path / "run"), teams=str(POOL), eval_matchups=20, shaping=0.5,
+                      shaping_end=0.1, shaping_anneal_updates=10, ent_coef_end=0.005, ent_anneal_updates=10,
+                      ppo={"ent_coef": 0.02})
+    if not POOL.exists():
+        pytest.skip("needs the team pool")
+    trainer = Trainer(cfg)
+    assert trainer.shaping_coef() == pytest.approx(0.5) and trainer.ent_coef() == pytest.approx(0.02)
+    trainer.update = 5
+    assert trainer.shaping_coef() == pytest.approx(0.3) and trainer.ent_coef() == pytest.approx(0.0125)
+    trainer.update = 50
+    assert trainer.shaping_coef() == pytest.approx(0.1) and trainer.ent_coef() == pytest.approx(0.005)
+
+
+@needs_sim
+def test_tactic_counter_sees_heuristic_protect_and_fakeout():
+    from champions_rl.baselines import make_baseline
+    from champions_rl.eval import EvalSuite, evaluate
+
+    logging.disable(logging.WARNING)
+    from champions_rl.teams import load_team_records
+    teams = [r["packed"] for r in load_team_records(POOL) if r.get("source") == "usage"]
+    suite = EvalSuite.build(teams, n=40, seed=3)
+    workers = [SimWorker(), SimWorker()]
+    try:
+        r = evaluate(suite, make_baseline("heuristic"), make_baseline("maxdamage"), workers)
+    finally:
+        for w in workers:
+            w.close()
+    heur, maxd = r.tactics["a"], r.tactics["b"]
+    assert heur["n"] > 0 and maxd["n"] > 0
+    assert heur["protect"] > maxd["protect"]  # max-damage never chooses Protect over a damaging move
+    assert maxd["switch"] == 0.0  # and never switches by choice
+    assert abs(sum(heur[c] for c in ("attack", "protect", "fakeout", "speed", "status", "switch")) - 1) < 1e-9

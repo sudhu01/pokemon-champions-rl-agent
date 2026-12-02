@@ -10,6 +10,15 @@ gets controllers for its two sides when its first decision arrives:
     `snapshot_every` updates and the newest `league_size` are kept. Playing old
     versions of itself keeps the policy from cycling between strategies that only beat
     the most recent one.
+  * baseline (probabilities in `baseline_probs`): the learner plays one side against a
+    fixed baseline player (max-damage, heuristic). Self-play alone can settle into a
+    style that only beats itself; the heuristic punishes a learner that never Protects
+    or uses Fake Out, so its games keep those tactics worth learning.
+
+Exploration: the entropy coefficient goes linearly from `ppo.ent_coef` to `ent_coef_end`
+over `ent_anneal_updates` (constant when that is 0). HP shaping anneals from `shaping`
+to `shaping_end` rather than necessarily to 0; it is potential-based, so a constant
+floor doesn't change the optimal policy, it only keeps denser credit for the critic.
 
 Team preview is uniformly random inside the env (the battle model trains on random
 selections). Teams come from the pool file with source weights; the teams of the
@@ -54,6 +63,7 @@ from champions_rl.rl.network import BattleNet, NetConfig
 from champions_rl.rl.policy import TorchPolicy
 from champions_rl.rl.ppo import PPOConfig, Trajectory, collate, explained_variance, gae, ppo_update, rewards_of, values_of
 from champions_rl.sim.worker import SimWorker
+from champions_rl.tactics import format_rates
 from champions_rl.teams import load_team_records
 
 _logger = logging.getLogger("champions_rl.rl.trainer")
@@ -71,15 +81,19 @@ class TrainConfig:
     rollout_steps: int = 8192  # learner decisions per update
     total_updates: int = 100
     shaping: float = 0.5  # HP-difference shaping coefficient at the start
-    shaping_anneal_updates: int = 60  # linearly down to 0 over this many updates
+    shaping_anneal_updates: int = 60  # linearly down to shaping_end over this many updates
+    shaping_end: float = 0.0
+    ent_coef_end: Optional[float] = None  # None: keep ppo.ent_coef constant
+    ent_anneal_updates: int = 0
     league_prob: float = 0.2  # share of battles against a past checkpoint
+    baseline_probs: Dict[str, float] = field(default_factory=dict)  # e.g. {"heuristic": 0.15}
     league_size: int = 10
     snapshot_every: int = 5
     eval_every: int = 10
     eval_matchups: int = 100  # 2 games each
     eval_seed: int = 0
     eval_source: Optional[List[str]] = field(default_factory=lambda: ["usage"])
-    eval_opponents: List[str] = field(default_factory=lambda: ["random", "maxdamage"])
+    eval_opponents: List[str] = field(default_factory=lambda: ["random", "maxdamage", "heuristic"])
     eval_workers: int = 3
     checkpoint_every: int = 5
     threads: int = 2  # torch threads while collecting (Node workers need the cores)
@@ -189,6 +203,10 @@ class Trainer:
         self.featurizer = ActionFeaturizer()
         self.learner = TorchPolicy(self.net, self.encoder, self.featurizer, greedy=False, seed=cfg.seed)
         self.league = League(cfg.league_size, self.encoder, self.featurizer, seed=cfg.seed + 1)
+        self.baselines = {name: make_baseline(name, seed=cfg.seed + 5 + i)
+                          for i, name in enumerate(sorted(cfg.baseline_probs))}
+        if sum(cfg.baseline_probs.values()) + cfg.league_prob > 1:
+            raise ValueError("league_prob + baseline_probs must not exceed 1")
         self.rng = random.Random(cfg.seed + 2)
         self.np_rng = np.random.default_rng(cfg.seed + 3)
 
@@ -265,13 +283,24 @@ class Trainer:
     def _controllers(self, battle_id: str) -> Dict[str, Any]:
         ctl = self.controllers.get(battle_id)
         if ctl is None:
-            opponent = self.league.sample() if self.rng.random() < self.cfg.league_prob else None
+            u = self.rng.random()
+            opponent: Any = None
+            kind = "mirror"
+            for name in sorted(self.cfg.baseline_probs):
+                u -= self.cfg.baseline_probs[name]
+                if u < 0:
+                    opponent, kind = name, name
+                    break
+            else:
+                if u < self.cfg.league_prob:
+                    opponent = self.league.sample()
+                    kind = "league" if opponent is not None else "mirror"
             if opponent is None:
                 ctl = {"p1": LEARNER, "p2": LEARNER, "kind": "mirror"}
             else:
                 learner_side = self.rng.choice(("p1", "p2"))
                 other = "p2" if learner_side == "p1" else "p1"
-                ctl = {learner_side: LEARNER, other: opponent, "kind": "league"}
+                ctl = {learner_side: LEARNER, other: opponent, "kind": kind}
             self.controllers[battle_id] = ctl
         return ctl
 
@@ -297,7 +326,8 @@ class Trainer:
                     traj.steps.append(step)
             else:
                 t0 = time.perf_counter()
-                for i, a in zip(idx, self.league.policy(who)(decisions)):
+                policy = self.baselines[who] if isinstance(who, str) else self.league.policy(who)
+                for i, a in zip(idx, policy(decisions)):
                     actions[i] = a
                 stats["opp_seconds"] += time.perf_counter() - t0
         return actions
@@ -317,16 +347,26 @@ class Trainer:
                 traj.reward = f.reward(side)
                 self.done.append(traj)
                 self.done_steps += len(traj)
-                if ctl["kind"] == "league":
-                    stats["league_games"] += 1
-                    stats["league_score"] += 0.5 * (traj.reward + 1)
+                kind = ctl["kind"]
+                if kind != "mirror":
+                    stats[f"{kind}_games"] = stats.get(f"{kind}_games", 0.0) + 1
+                    stats[f"{kind}_score"] = stats.get(f"{kind}_score", 0.0) + 0.5 * (traj.reward + 1)
 
     # --- main loop --------------------------------------------------------------------
 
     def shaping_coef(self) -> float:
-        if self.cfg.shaping_anneal_updates <= 0:
-            return 0.0
-        return self.cfg.shaping * max(0.0, 1.0 - self.update / self.cfg.shaping_anneal_updates)
+        cfg = self.cfg
+        if cfg.shaping_anneal_updates <= 0:
+            return cfg.shaping_end
+        frac = min(1.0, self.update / cfg.shaping_anneal_updates)
+        return cfg.shaping + frac * (cfg.shaping_end - cfg.shaping)
+
+    def ent_coef(self) -> float:
+        start = self.cfg.ppo.get("ent_coef", PPOConfig().ent_coef)
+        end, n = self.cfg.ent_coef_end, self.cfg.ent_anneal_updates
+        if end is None or n <= 0:
+            return start
+        return start + min(1.0, self.update / n) * (end - start)
 
     def train(self) -> None:
         cfg = self.cfg
@@ -342,8 +382,7 @@ class Trainer:
             if self.update == 0 and cfg.eval_every:
                 self._evaluate(eval_workers)
             while self.update < cfg.total_updates:
-                stats = {k: 0.0 for k in ("battles", "turns", "act_seconds", "opp_seconds", "league_games",
-                                          "league_score")}
+                stats = {k: 0.0 for k in ("battles", "turns", "act_seconds", "opp_seconds")}
                 t0 = time.perf_counter()
                 while self.done_steps < cfg.rollout_steps:
                     batch = env.recv()
@@ -375,6 +414,7 @@ class Trainer:
         data = collate(trajectories)
         shaping = self.shaping_coef()
         rewards = rewards_of(data, pcfg.gamma, shaping)
+        pcfg.ent_coef = self.ent_coef()
         values = values_of(self.net, data)
         adv = gae(rewards, values, data["episode_end"], pcfg.gamma, pcfg.gae_lambda)
         returns = (adv + values).astype(np.float32)
@@ -401,7 +441,9 @@ class Trainer:
             "battles_per_s": stats["battles"] / max(collect_s, 1e-9), "steps_per_s": n / max(collect_s, 1e-9),
             "collect_s": collect_s, "update_s": update_s, "act_s": stats["act_seconds"],
             "opp_s": stats["opp_seconds"], "shaping": shaping, "lag": lag, "learner_win": wins,
-            "league_score": stats["league_score"] / stats["league_games"] if stats["league_games"] else None,
+            "league_score": stats["league_score"] / stats["league_games"] if stats.get("league_games") else None,
+            **{f"{k}_score": stats[f"{k}_score"] / stats[f"{k}_games"]
+               for k in self.cfg.baseline_probs if stats.get(f"{k}_games")},
             "explained_var": explained_variance(values, returns), "value_mean": float(values.mean()),
             "feature_failures": self.featurizer.failures, "env_invalid": env.stats["invalid"],
             "env_auto": env.stats["auto"], "wall": self.wall, "lr": self.ppo_cfg.lr,
@@ -409,11 +451,14 @@ class Trainer:
         }
         self._log(row)
         league = row["league_score"]
+        vs_base = "".join(f" | vs {k} {100 * row[f'{k}_score']:.0f}%" for k in self.cfg.baseline_probs
+                          if f"{k}_score" in row)
         print(f"upd {self.update:4d} | steps {self.total_steps:>8,} | battles {self.total_battles:>6,} | "
               f"{row['battles_per_s']:.1f} b/s, {row['steps_per_s']:.0f} st/s | collect {collect_s:.0f}s "
               f"update {update_s:.0f}s | ent {out['entropy']:.2f} kl {out['approx_kl']:.3f} "
               f"clip {out['clipfrac']:.2f} vloss {out['value_loss']:.3f} ev {row['explained_var']:.2f} | "
-              f"vs league {'-' if league is None else f'{100 * league:.0f}%'} | turns {row['mean_turns']:.1f}",
+              f"vs league {'-' if league is None else f'{100 * league:.0f}%'}{vs_base} | "
+              f"turns {row['mean_turns']:.1f}",
               flush=True)
 
     def _evaluate(self, workers: Sequence[SimWorker]) -> List[MatchResult]:
@@ -424,11 +469,12 @@ class Trainer:
                          names=(f"ppo@{self.update}", name), battles_per_worker=16)
             results.append(r)
             print(f"  eval {r.summary()}", flush=True)
+            print(f"       tactics {format_rates(r.tactics['a'])}", flush=True)
             self._log({"eval": name, "update": self.update, "steps": self.total_steps, "score": r.score,
                        "ci95": r.ci95, "wins": r.wins, "losses": r.losses, "ties": r.ties, "games": r.games,
                        "mean_turns": r.mean_turns, "suite": self.suite.name,
                        "suite_fingerprint": self.suite.fingerprint(), "seconds": r.seconds,
-                       "invalid": r.stats.get("invalid", 0)})
+                       "invalid": r.stats.get("invalid", 0), "tactics": r.tactics})
         return results
 
     def _log(self, row: Dict[str, Any]) -> None:

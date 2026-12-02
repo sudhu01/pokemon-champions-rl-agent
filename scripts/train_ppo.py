@@ -34,6 +34,12 @@ def main() -> None:
     parser.add_argument("--snapshot-every", type=int, default=d.snapshot_every)
     parser.add_argument("--shaping", type=float, default=d.shaping)
     parser.add_argument("--shaping-anneal", type=int, default=d.shaping_anneal_updates)
+    parser.add_argument("--shaping-end", type=float, default=d.shaping_end, help="shaping floor after annealing")
+    parser.add_argument("--ent-coef-end", type=float, default=None,
+                        help="anneal the entropy coefficient from ppo.ent_coef to this")
+    parser.add_argument("--ent-anneal", type=int, default=0, help="updates over which to anneal it")
+    parser.add_argument("--baselines", type=json.loads, default={},
+                        help='share of battles against fixed baselines, e.g. \'{"heuristic": 0.15, "maxdamage": 0.05}\'')
     parser.add_argument("--eval-every", type=int, default=d.eval_every, help="0 disables evaluation")
     parser.add_argument("--eval-matchups", type=int, default=d.eval_matchups)
     parser.add_argument("--eval-opponents", nargs="+", default=d.eval_opponents)
@@ -49,7 +55,9 @@ def main() -> None:
     cfg = TrainConfig(
         run_dir=str(PROJECT_ROOT / "runs" / "ppo" / args.name), teams=args.teams, workers=args.workers,
         battles_per_worker=args.concurrency, rollout_steps=args.rollout_steps, total_updates=args.updates,
-        shaping=args.shaping, shaping_anneal_updates=args.shaping_anneal, league_prob=args.league_prob,
+        shaping=args.shaping, shaping_anneal_updates=args.shaping_anneal, shaping_end=args.shaping_end,
+        ent_coef_end=args.ent_coef_end, ent_anneal_updates=args.ent_anneal, baseline_probs=args.baselines,
+        league_prob=args.league_prob,
         snapshot_every=args.snapshot_every, eval_every=args.eval_every, eval_matchups=args.eval_matchups,
         eval_opponents=args.eval_opponents, checkpoint_every=args.checkpoint_every, threads=args.threads,
         update_threads=args.update_threads, seed=args.seed, net=args.net, ppo=args.ppo,

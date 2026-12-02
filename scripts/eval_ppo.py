@@ -28,6 +28,7 @@ from champions_rl.config import FORMAT_ID, PROJECT_ROOT, TEAMS_DIR
 from champions_rl.eval import EvalSuite, evaluate
 from champions_rl.rl.trainer import load_policy
 from champions_rl.sim import SimWorker
+from champions_rl.tactics import format_rates
 from champions_rl.teams import load_team_records
 
 HELD_OUT = 100  # the trainer's default eval_matchups
@@ -67,10 +68,12 @@ def main() -> None:
             if len(suite) > HELD_OUT and len(held) == HELD_OUT:
                 line += f" | first {HELD_OUT} (held out of training): {100 * float(np.mean(held)):.1f}%"
             print(line, flush=True)
+            print(f"    {name}: {format_rates(r.tactics['a'])}\n    {opp}: {format_rates(r.tactics['b'])}",
+                  flush=True)
             results.append({"a": r.a, "b": r.b, "score": r.score, "ci95": r.ci95, "wins": r.wins,
                             "losses": r.losses, "ties": r.ties, "games": r.games, "mean_turns": r.mean_turns,
                             "held_out_score": float(np.mean(held)) if held else None,
-                            "seconds": r.seconds, "env_stats": r.stats})
+                            "seconds": r.seconds, "env_stats": r.stats, "tactics": r.tactics})
     finally:
         for w in workers:
             w.close()

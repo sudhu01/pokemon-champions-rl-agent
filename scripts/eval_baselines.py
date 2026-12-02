@@ -20,6 +20,7 @@ from champions_rl.baselines import BASELINES, make_baseline
 from champions_rl.config import FORMAT_ID, PROJECT_ROOT, TEAMS_DIR
 from champions_rl.eval import EvalSuite, round_robin
 from champions_rl.sim import SimWorker
+from champions_rl.tactics import format_rates
 from champions_rl.teams import load_team_records
 
 
@@ -45,7 +46,8 @@ def main() -> None:
     try:
         results = round_robin(
             suite, {name: (lambda name=name: make_baseline(name, seed=args.suite_seed)) for name in args.players},
-            workers, battles_per_worker=args.concurrency, on_result=lambda r: print(r.summary(), flush=True),
+            workers, battles_per_worker=args.concurrency, on_result=lambda r: print(f"{r.summary()}\n    {r.a}: {format_rates(r.tactics['a'])}"
+                                     f"\n    {r.b}: {format_rates(r.tactics['b'])}", flush=True),
         )
     finally:
         for w in workers:
@@ -59,7 +61,7 @@ def main() -> None:
         "teams": Path(args.teams).name, "sources": args.source,
         "results": [{"a": r.a, "b": r.b, "score": r.score, "ci95": r.ci95, "wins": r.wins,
                      "losses": r.losses, "ties": r.ties, "games": r.games, "mean_turns": r.mean_turns,
-                     "seconds": r.seconds, "env_stats": r.stats} for r in results],
+                     "seconds": r.seconds, "env_stats": r.stats, "tactics": r.tactics} for r in results],
     }, indent=2), encoding="utf-8")
     print(f"wrote {path}")
 

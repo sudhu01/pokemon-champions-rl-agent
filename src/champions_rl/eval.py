@@ -80,6 +80,7 @@ class MatchResult:
     pair_scores: List[float] = field(default_factory=list)  # A's mean score per matchup
     seconds: float = 0.0
     stats: Dict[str, int] = field(default_factory=dict)  # env counters summed over both seatings
+    tactics: Dict[str, Dict[str, float]] = field(default_factory=dict)  # "a"/"b" -> TacticCounter rates
 
     @property
     def score(self) -> float:
@@ -139,8 +140,12 @@ def evaluate(
     names: Tuple[str, str] = ("A", "B"),
     battles_per_worker: int = 16,
 ) -> MatchResult:
-    """Play every matchup of `suite` twice, A as p1 then A as p2. Scores are A's."""
+    """Play every matchup of `suite` twice, A as p1 then A as p2. Scores are A's.
+    The result also carries how often each side used each tactic (`champions_rl.tactics`)."""
+    from champions_rl.tactics import TacticCounter
+
     t0 = time.perf_counter()
+    a, b = TacticCounter(a), TacticCounter(b)
     scores = [0.0] * len(suite)
     wins = losses = ties = 0
     all_turns: List[int] = []
@@ -162,7 +167,7 @@ def evaluate(
     return MatchResult(
         a=names[0], b=names[1], games=2 * len(suite), wins=wins, losses=losses, ties=ties,
         mean_turns=sum(all_turns) / max(len(all_turns), 1), pair_scores=scores,
-        seconds=time.perf_counter() - t0, stats=stats,
+        seconds=time.perf_counter() - t0, stats=stats, tactics={"a": a.rates(), "b": b.rates()},
     )
 
 
