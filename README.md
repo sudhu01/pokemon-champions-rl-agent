@@ -1,4 +1,4 @@
-# Champions RL
+﻿# Champions RL
 
 A reinforcement-learning agent for **Pokémon Champions doubles (VGC)**, trained through self-play on Pokémon Showdown's `[Gen 9 Champions]` formats.
 
@@ -17,10 +17,12 @@ showdown_tools/      Node scripts that call Showdown's simulator directly
   sim_worker.js        many battles in one Node process, driven over stdin/stdout JSON
   replay_check.js      replays bridge battles through Showdown's stock BattleStream
   damage_oracle.js     reference damage numbers from Showdown's engine (checks the baselines)
+  team_tools.js        validate/normalise sampled sets and import pasted teams
 src/champions_rl/
   config.py            format ID, paths, server port (CHAMPIONS_FORMAT / SHOWDOWN_DIR env vars)
   dex.py               makes poke-env use the exported Champions data
-  teams.py             team pool for self-play
+  teams.py             team pool for self-play (mixed sources, validation, paste import)
+  usage.py             Smogon usage stats: team sampler, mutations, opponent-set belief
   players.py           random player for poke-env over websockets (smoke test)
   baselines/           evaluation baselines: random, max-damage, heuristic + damage estimate
   eval.py              fixed evaluation suite, seat-swapped matches, round robin
@@ -33,6 +35,7 @@ scripts/
   bench_bridge.py      bridge throughput against number of processes/workers
   bench_env.py         self-play env throughput, with and without the encoders
   eval_baselines.py    round robin between the baselines on the evaluation suite
+  build_team_pool.py   build the self-play team pool from usage stats, pastes, mutations
 tests/
 ```
 
@@ -43,7 +46,7 @@ Run the Node install from PowerShell. npm's install scripts fail under Git Bash 
 ```powershell
 uv sync                                   # Python 3.13 env with poke-env
 ./scripts/setup_showdown.ps1              # Showdown -> ~/dev/pokemon-showdown, exports data/dex
-node showdown_tools/random_team.js --n 500 --seed 1 --out data/teams/random_regmc.jsonl
+node showdown_tools/random_team.js --n 500 --seed 1 --out data/teams/random_regmd.jsonl
 ./scripts/start_showdown.ps1              # leave running in its own terminal
 uv run python scripts/smoke_test.py --battles 100 --concurrency 8 --replays
 uv run pytest
@@ -132,6 +135,33 @@ Both damage players beat random ~97% of the time. On random teams the heuristic 
 
 Checks (`tests/test_baselines.py`): the damage estimate against the Showdown oracle (median error < 3%, > 90% within 15%), hand-checked cases (Levitate, 4× vs ½×, spread, Champions stat formula, Mega-Z formes), no illegal choices and > 85% wins against random for both damage players, and an identical replay of the suite with a different worker count and concurrency.
 
+## Team pool
+
+`uv run python scripts/build_team_pool.py --month 2026-11` writes `data/teams/pool_<format>.jsonl` (one `{"packed", "export", "source"}` per line, ~40 s). Every team passes Showdown's validator (`showdown_tools/team_tools.js`). Load it with `TeamPool.from_file(path, source_weights={"usage": 0.5, "mutant": 0.35, "random": 0.15})`.
+
+Sources:
+
+- **usage**: sampled from Smogon's monthly ladder stats (`smogon.com/stats/<month>/chaos/<format>-1500.json`, fetched once to `data/usage/`; Reg M-C November 2026 covers ~1.06M battles). The first species is drawn by usage. Each next one is drawn by its mean co-usage with the members already picked, plus a 5% share of plain usage. The rules: Species Clause on base species, at most one Mega, and Item Clause. Each set draws its ability, item, 4 moves (without replacement) and Stat Point spread from that species' own distributions. Options under 1% are dropped. Megas come from their battle-forme entries (`Metagross-Mega`), and `team_tools.js` turns them back into base species + stone.
+- **paste**: real teams from Showdown export / pokepaste text (`--pastes <folder of .txt>`; a file may hold several teams separated by `=== [format] name ===` headers). pokebase.app's team listings are disallowed in its robots.txt, so nothing is scraped from it.
+- **mutant**: usage-guided edits of usage/paste teams (`mutate_team`: swap a move, item, ability, spread or a whole member chosen by co-usage), 2 edits per team by default.
+- **random**: random legal teams (`random_team.js`).
+
+Limitations: the chaos files only hold per-species marginals, so a set's moves, item and spread are drawn independently. You get plausible sets, not exact copies of real ones. For example, a sampled set can pair a special spread with physical moves when the species runs both. Real pastes fill that gap.
+
+**Opponent-set belief** (`usage.SetBelief`). `posterior(species, revealed_moves, item, ability)` gives P(has move) for every move, plus item, ability and spread distributions. Revealed moves get probability 1. The remaining 4 − r slots are shared among the unrevealed moves in proportion to usage, with each probability capped at 1. The baselines and encoder don't use it yet.
+
+Baselines on usage teams (`scripts/eval_baselines.py --teams data/teams/pool_gen9championsvgc2026regmc.jsonl --source usage`, suite `f5c3558aa975`):
+
+| Pairing (usage teams, Reg M-C) | First player's score | Games |
+|---|---|---|
+| random vs maxdamage | 3.5% ± 1.1 | 1,000 |
+| random vs heuristic | 3.4% ± 1.1 | 1,000 |
+| maxdamage vs heuristic | 44.0% ± 2.4 | 1,000 |
+
+With realistic teams (Fake Out, Protect, Tailwind, Trick Room and Intimidate are common), the heuristic now beats max-damage, unlike on random teams. Battles are shorter, at ~6 turns.
+
+Checks (`tests/test_teams.py`): usage parsing, ≥95% of sampled teams and mutants validate (mutants differ from their parent), paste import, including a broken paste, the belief update, and pool source weights.
+
 ## Switching regulation
 
 Every regulation-specific setting depends on the format ID. To move to a new regulation, for example M-D once Showdown adds it:
@@ -141,7 +171,7 @@ $env:CHAMPIONS_FORMAT = "gen9championsvgc2026regmd"
 ./scripts/setup_showdown.ps1     # pulls the latest Showdown and re-exports data/dex/<format>
 ```
 
-`data/dex/<format>/meta.json` records the Showdown commit the data came from.
+`data/dex/<format>/meta.json` records the Showdown commit the data came from. Then rebuild the team pool from that regulation's usage stats (`build_team_pool.py --month <first full month>`). Until a month of M-D ladder data exists, M-C stats are the closest prior, but species or moves the new regulation removed will fail validation and be dropped.
 
 ## Throughput (dev laptop: Ryzen 5 5600H, 6 cores / 12 threads; Reg M-C; random vs random)
 

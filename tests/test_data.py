@@ -46,7 +46,7 @@ def test_legal_pool_covers_core_archetypes():
 
 
 def test_random_team_file():
-    path: Path = TEAMS_DIR / "random_regmc.jsonl"
+    path: Path = TEAMS_DIR / "random_regmd.jsonl"
     if not path.exists():
         pytest.skip("generate teams with showdown_tools/random_team.js first")
     teams = load_packed_teams(path)

@@ -3,7 +3,7 @@
 // These are the "random legal" slice of the self-play team pool (the rest will
 // come from real tournament/ladder teams and mutations of them).
 //
-// Usage: node showdown_tools/random_team.js --format gen9championsvgc2026regmc --n 100 --seed 1 [--out teams.jsonl]
+// Usage: node showdown_tools/random_team.js --format gen9championsvgc2026regmd --n 100 --seed 1 [--out teams.jsonl]
 // Output: one JSON object per line: {"packed": "...", "export": "..."}
 
 const fs = require('fs');
@@ -12,7 +12,7 @@ const { loadSim, parseArgs, makeRng } = require('./lib');
 const { STATS } = require('./legality');
 
 const args = parseArgs(process.argv.slice(2), {
-	format: 'gen9championsvgc2026regmc',
+	format: 'gen9championsvgc2026regmd',
 	n: '10',
 	seed: String(Date.now() % 2147483647),
 	out: '',

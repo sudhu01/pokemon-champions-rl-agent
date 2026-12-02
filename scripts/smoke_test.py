@@ -29,7 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--battles", type=int, default=20)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--format", default=FORMAT_ID)
-    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmc.jsonl"))
+    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmd.jsonl"))
     parser.add_argument("--replays", action="store_true", help="save HTML replays to data/replays")
     return parser.parse_args()
 

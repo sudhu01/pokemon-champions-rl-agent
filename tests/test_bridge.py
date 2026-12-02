@@ -19,7 +19,7 @@ from champions_rl.players import random_policy
 from champions_rl.sim import SimWorker, run_battles, to_sim_choice
 from champions_rl.teams import load_packed_teams
 
-TEAMS_FILE = TEAMS_DIR / "random_regmc.jsonl"
+TEAMS_FILE = TEAMS_DIR / "random_regmd.jsonl"
 
 pytestmark = pytest.mark.skipif(
     not (SHOWDOWN_DIR / "dist" / "sim").exists()

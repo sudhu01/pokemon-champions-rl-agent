@@ -2,7 +2,7 @@
 // Export Showdown's game data for a Champions format to JSON so the Python side
 // (feature encoders, poke-env) uses exactly the numbers the simulator uses.
 //
-// Usage: node showdown_tools/export_dex.js --format gen9championsvgc2026regmc --out data/dex
+// Usage: node showdown_tools/export_dex.js --format gen9championsvgc2026regmd --out data/dex
 
 const fs = require('fs');
 const path = require('path');
@@ -11,7 +11,7 @@ const { loadSim, parseArgs, showdownDir } = require('./lib');
 const { computeLegality } = require('./legality');
 
 const args = parseArgs(process.argv.slice(2), {
-	format: 'gen9championsvgc2026regmc',
+	format: 'gen9championsvgc2026regmd',
 	out: path.join(__dirname, '..', 'data', 'dex'),
 });
 

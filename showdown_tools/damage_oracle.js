@@ -12,7 +12,7 @@
 // getDamage skips the ModifyType/ModifyMove events, so effects that live there (the
 // -ate abilities, Sheer Force, Weather Ball's type) are not in these numbers.
 //
-// Usage: node showdown_tools/damage_oracle.js --pairs 100 --seed 1 [--teams data/teams/random_regmc.jsonl]
+// Usage: node showdown_tools/damage_oracle.js --pairs 100 --seed 1 [--teams data/teams/random_regmd.jsonl]
 
 const fs = require('fs');
 const path = require('path');
@@ -21,10 +21,10 @@ const { showdownDir, parseArgs, makeRng } = require('./lib');
 const { Battle } = require(path.join(showdownDir(), 'dist', 'sim', 'battle'));
 
 const args = parseArgs(process.argv.slice(2), {
-	format: 'gen9championsvgc2026regmc',
+	format: 'gen9championsvgc2026regmd',
 	pairs: '100',
 	seed: '1',
-	teams: path.join(__dirname, '..', 'data', 'teams', 'random_regmc.jsonl'),
+	teams: path.join(__dirname, '..', 'data', 'teams', 'random_regmd.jsonl'),
 });
 
 const teams = fs.readFileSync(args.teams, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l).packed);

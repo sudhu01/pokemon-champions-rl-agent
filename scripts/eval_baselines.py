@@ -20,7 +20,7 @@ from champions_rl.baselines import BASELINES, make_baseline
 from champions_rl.config import FORMAT_ID, PROJECT_ROOT, TEAMS_DIR
 from champions_rl.eval import EvalSuite, round_robin
 from champions_rl.sim import SimWorker
-from champions_rl.teams import load_packed_teams
+from champions_rl.teams import load_team_records
 
 
 def main() -> None:
@@ -30,12 +30,15 @@ def main() -> None:
     parser.add_argument("--suite-seed", type=int, default=0)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=16, help="battles per worker at a time")
-    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmc.jsonl"))
+    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmd.jsonl"))
+    parser.add_argument("--source", nargs="*", default=None, help="only teams from these pool sources (usage, mutant, paste, random)")
     parser.add_argument("--out", default=str(PROJECT_ROOT / "runs" / "eval"))
     args = parser.parse_args()
     logging.disable(logging.WARNING)
 
-    suite = EvalSuite.build(load_packed_teams(Path(args.teams)), n=args.matchups, seed=args.suite_seed)
+    records = load_team_records(Path(args.teams))
+    teams = [r["packed"] for r in records if not args.source or r.get("source", "random") in args.source]
+    suite = EvalSuite.build(teams, n=args.matchups, seed=args.suite_seed)
     print(f"suite {suite.name} ({suite.fingerprint()}): {len(suite)} matchups, "
           f"{2 * len(suite)} games per pairing, teams from {Path(args.teams).name}", flush=True)
     workers = [SimWorker() for _ in range(args.workers)]
@@ -53,7 +56,7 @@ def main() -> None:
     path = out / f"baselines_{time.strftime('%Y%m%d-%H%M%S')}.json"
     path.write_text(json.dumps({
         "format": FORMAT_ID, "suite": suite.name, "suite_fingerprint": suite.fingerprint(),
-        "teams": Path(args.teams).name,
+        "teams": Path(args.teams).name, "sources": args.source,
         "results": [{"a": r.a, "b": r.b, "score": r.score, "ci95": r.ci95, "wins": r.wins,
                      "losses": r.losses, "ties": r.ties, "games": r.games, "mean_turns": r.mean_turns,
                      "seconds": r.seconds, "env_stats": r.stats} for r in results],

@@ -12,6 +12,8 @@ node_modules/
 data/dex/
 data/teams/
 data/replays/
+data/usage/
+data/pastes/
 
 # Training outputs
 runs/

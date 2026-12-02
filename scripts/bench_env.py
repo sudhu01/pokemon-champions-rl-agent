@@ -26,7 +26,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=2, help="Node workers (lanes)")
     parser.add_argument("--concurrency", type=int, default=16, help="battles per worker at a time")
     parser.add_argument("--battles", type=int, default=300)
-    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmc.jsonl"))
+    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmd.jsonl"))
     args = parser.parse_args()
     logging.disable(logging.WARNING)
 

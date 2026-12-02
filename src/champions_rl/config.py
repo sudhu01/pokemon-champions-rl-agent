@@ -8,7 +8,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-FORMAT_ID = os.environ.get("CHAMPIONS_FORMAT", "gen9championsvgc2026regmc")
+FORMAT_ID = os.environ.get("CHAMPIONS_FORMAT", "gen9championsvgc2026regmd")
 
 # Pokémon Showdown checkout (kept outside OneDrive so node_modules isn't synced).
 SHOWDOWN_DIR = Path(os.environ.get("SHOWDOWN_DIR", Path.home() / "dev" / "pokemon-showdown"))

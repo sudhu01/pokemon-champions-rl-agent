@@ -27,7 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=2, help="Node workers per Python process")
     parser.add_argument("--concurrency", type=int, default=24, help="battles per worker at a time")
     parser.add_argument("--battles", type=int, default=200, help="battles per Python process")
-    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmc.jsonl"))
+    parser.add_argument("--teams", default=str(TEAMS_DIR / "random_regmd.jsonl"))
     parser.add_argument("--format", default=FORMAT_ID)
     return parser.parse_args()
 

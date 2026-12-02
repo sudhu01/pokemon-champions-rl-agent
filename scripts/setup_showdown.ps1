@@ -3,7 +3,7 @@
 # Run from PowerShell, not Git Bash: npm install scripts fail under Git Bash on this machine.
 param(
     [string]$ShowdownDir = $(if ($env:SHOWDOWN_DIR) { $env:SHOWDOWN_DIR } else { Join-Path $HOME "dev\pokemon-showdown" }),
-    [string]$Format = $(if ($env:CHAMPIONS_FORMAT) { $env:CHAMPIONS_FORMAT } else { "gen9championsvgc2026regmc" })
+    [string]$Format = $(if ($env:CHAMPIONS_FORMAT) { $env:CHAMPIONS_FORMAT } else { "gen9championsvgc2026regmd" })
 )
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot

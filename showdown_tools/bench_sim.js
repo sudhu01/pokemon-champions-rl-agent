@@ -3,16 +3,16 @@
 // websockets and no Python. This is the ceiling per CPU core, and the number that
 // sizes the training machine.
 //
-// Usage: node showdown_tools/bench_sim.js --battles 200 [--teams data/teams/random_regmc.jsonl]
+// Usage: node showdown_tools/bench_sim.js --battles 200 [--teams data/teams/random_regmd.jsonl]
 
 const fs = require('fs');
 const path = require('path');
 const { loadSim, parseArgs, showdownDir } = require('./lib');
 
 const args = parseArgs(process.argv.slice(2), {
-	format: 'gen9championsvgc2026regmc',
+	format: 'gen9championsvgc2026regmd',
 	battles: '200',
-	teams: path.join(__dirname, '..', 'data', 'teams', 'random_regmc.jsonl'),
+	teams: path.join(__dirname, '..', 'data', 'teams', 'random_regmd.jsonl'),
 });
 
 async function runBattle(sim, RandomPlayerAI, formatid, p1team, p2team, seed) {

@@ -24,7 +24,7 @@ from champions_rl.eval import EvalSuite, evaluate
 from champions_rl.sim import SimWorker
 from champions_rl.teams import load_packed_teams
 
-TEAMS_FILE = TEAMS_DIR / "random_regmc.jsonl"
+TEAMS_FILE = TEAMS_DIR / "random_regmd.jsonl"
 needs_sim = pytest.mark.skipif(
     not (SHOWDOWN_DIR / "dist" / "sim").exists()
     or not (DEX_DIR / "legal.json").exists()
