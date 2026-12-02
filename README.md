@@ -28,6 +28,7 @@ src/champions_rl/
   eval.py              fixed evaluation suite, seat-swapped matches, round robin
   sim/                 direct simulator bridge: Node workers + poke-env state tracking
   env/                 self-play env, action space + masks, observation encoders
+  rl/                  battle model: network, action features, PPO, self-play trainer
 scripts/
   setup_showdown.ps1   clone/build Showdown and export the dex
   start_showdown.ps1   run a local server (watch at http://localhost:8000)
@@ -35,6 +36,8 @@ scripts/
   bench_bridge.py      bridge throughput against number of processes/workers
   bench_env.py         self-play env throughput, with and without the encoders
   eval_baselines.py    round robin between the baselines on the evaluation suite
+  train_ppo.py         PPO self-play training for the battle model (checkpoint/resume)
+  eval_ppo.py          a PPO checkpoint against the baselines on the evaluation suite
   build_team_pool.py   build the self-play team pool from usage stats, pastes, mutations
 tests/
 ```
@@ -161,6 +164,66 @@ Baselines on usage teams (`scripts/eval_baselines.py --teams data/teams/pool_gen
 With realistic teams (Fake Out, Protect, Tailwind, Trick Room and Intimidate are common), the heuristic now beats max-damage, unlike on random teams. Battles are shorter, at ~6 turns.
 
 Checks (`tests/test_teams.py`): usage parsing, ≥95% of sampled teams and mutants validate (mutants differ from their parent), paste import, including a broken paste, the belief update, and pool source weights.
+
+## Battle model: PPO self-play
+
+`champions_rl.rl` trains the battle model with PPO, entirely through self-play. The baselines are only used for evaluation.
+
+```powershell
+uv run python scripts/train_ppo.py --name cpu1 --updates 60                 # runs/ppo/cpu1/
+uv run python scripts/train_ppo.py --name cpu1 --updates 80 --resume        # continue (spot-safe)
+uv run python scripts/eval_ppo.py runs/ppo/cpu1/checkpoints/update_00080.pt --matchups 1000
+```
+
+**Network** (`rl/network.py`, ~425k parameters at the CPU default `d_model=64`).
+- **Rows.** Each Pokémon row becomes a token built from its species (a learned embedding plus static base stats and types), item, ability, four moves (each a learned embedding plus static move data, PP, disabled and known flags) and its battle-state features. A field token is added, and a 2-layer transformer mixes the tokens.
+- **Actor.** Slot 1 scores its 27 actions with a query from its own token and the global token. Each action is described by the move token, the target token (foe a, foe b or ally, located through the slot features, or the bench Pokémon for a switch), the Mega flag and the action features. Slot 2 is scored the same way, with slot 1's chosen action added to its query, so the policy is P(a1)·P(a2 | a1) under `joint_mask2`.
+- **Critic.** A separate transformer over the actor's rows plus the opponent's four exact rows (asymmetric actor-critic).
+- **Memory.** The actor sees only the current observation. A recurrent core over the turn history is not built yet.
+
+**Action features** (`rl/features.py`). For every (slot, action) pair, the baselines' damage estimate supplies:
+- expected damage to each foe and to the ally, plus the KO flags
+- whether the move goes first, Fake Out flinches, Protect, Mega and speed control
+- for switches, the incoming Pokémon's matchup and the threat it would face
+
+These features use only what the player can see. Without them the network would have to learn the damage formula and the type chart from wins and losses alone, which takes far more battles than a CPU run has.
+
+**Training** (`rl/trainer.py`, `rl/ppo.py`).
+- **Opponents.** 80% of battles are mirrors (the learner plays both sides, and both trajectories are trained on). 20% are against a past checkpoint: snapshots are taken every 5 updates and the last 10 are kept, and only the learner's side is trained on.
+- **Rewards.** ±1 for a win or loss, plus potential-based HP-difference shaping (coefficient 0.5, annealed to 0 by update 60). Advantages use GAE (γ 0.99, λ 0.95), with values recomputed by the current critic before each update.
+- **Update.** One update per 8,192 learner decisions: 4 epochs of 1,024-step minibatches, clip 0.2, early stop when KL exceeds 0.05.
+- **Teams.** Drawn from the pool (usage 0.5, mutant 0.35, random 0.15). Team preview is uniformly random. The teams of the 100-matchup evaluation suite are held out of training.
+- **Checkpoints.** `latest.pt` is written atomically every 5 updates and on Ctrl+C. It holds the network, optimizer, league, counters and every RNG state, so `--resume` continues the run; `--ppo '{"lr": ...}'` can change the learning rate on resume. A weights-only `update_XXXXX.pt` is kept for each checkpoint, and it is stored with the vocab fingerprint.
+- **Logging.** Every update appends a row to `metrics.jsonl`, and so does every evaluation, which also records the suite fingerprint.
+
+**First CPU run** (`runs/ppo/cpu1`, dev laptop, 3 Node workers, 1 Python process). It ran 80 updates: 657k learner decisions and 43k battles in 69 minutes of training time. The learning rate was 3e-4 for updates 1–25, 1e-3 for 26–60 (resumed), and 3e-4 again for 61–80. The entropy coefficient was 0.01, then 0.005 from update 26. The greedy policy against the baselines on usage teams (suite `n1000-s0`; its first 100 matchups are the held-out training-eval suite):
+
+| Checkpoint | vs random | vs maxdamage | vs heuristic |
+|---|---|---|---|
+| update 0 (untrained) | 74.5% (200 games) | 11.0% (200 games) | |
+| update 25 | | 50.3% ± 1.7 | |
+| update 45 | | 52.1% ± 1.7 | |
+| update 60 | | 51.9% ± 1.7 | 45.9% ± 1.7 |
+| **update 80** | **97.6% ± 0.7** | **52.5% ± 1.7** | 46.8% ± 1.7 |
+| *for reference: heuristic* | | 56.6% ± 1.7 | |
+
+Rows with ± are 2,000 games each (1,000 matchups × both seats).
+
+- **It learns.** Against random it goes from 74.5% at initialisation to ~97% by update 5. Against max-damage it goes from 11% to ~45% by update 5 (≈40k decisions, 5 minutes), and passes 50% by update 30.
+- **It beats max-damage, narrowly.** The 95% interval at update 80 is 50.8–54.2%. That margin is smaller than it looks: in ~73% of matchups each side wins once after the seat swap, so the result turns on the other ~27%, and there the agent wins about 2 to 1.
+- **It doesn't reach the hand-written heuristic yet.** It scores 46.8% against it.
+- **It plateaued** from about update 45, at roughly 52%, whatever the learning rate. Its play resembles max-damage's: it rarely switches and uses Protect a little more (3.5% of slot actions vs 0.6%).
+- **Greedy beats sampled.** Sampling from the policy instead scores 50.7% against max-damage.
+- **Cost.** An update takes ~25 s of collection plus ~20 s of PPO on the CPU. Collection runs at ~23 battles/s (~330 learner decisions/s), and 60% of it is spent in the learner's own Python: encoding, action features and the network, about 1.8 ms per decision.
+- **Errors.** 0 illegal choices and 0 action-feature failures over the whole run.
+
+Next levers, in the likely order of payoff: much more experience and a bigger network (657k decisions is about an hour of one laptop); several actor processes per learner (one Python process is the bottleneck); feeding the opponent-set belief (`usage.SetBelief`) into the observation; and a recurrent core.
+
+Checks (`tests/test_ppo.py`):
+- GAE against a direct sum, and the shaping telescoping to the outcome.
+- 40 real battles with 0 illegal choices; the training pass's log-probabilities match the acting pass's to 1e-4.
+- A two-update run that checkpoints, resumes and keeps counting.
+- League snapshots stay playable until their battles end.
 
 ## Switching regulation
 
