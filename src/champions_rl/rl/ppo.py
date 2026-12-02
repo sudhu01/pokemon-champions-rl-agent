@@ -40,6 +40,7 @@ class PPOConfig:
     ent_coef: float = 0.01
     max_grad_norm: float = 0.5
     target_kl: float = 0.05  # stop the epoch loop early past this (0 disables)
+    value_epochs: int = 0  # extra critic-only epochs after the PPO epochs (not cut by target_kl)
 
     def to_dict(self) -> Dict[str, float]:
         return asdict(self)
@@ -147,8 +148,28 @@ def ppo_update(net: BattleNet, optimizer: torch.optim.Optimizer, data: Dict[str,
         epochs_done += 1
         if cfg.target_kl and kls and float(np.mean(kls)) > cfg.target_kl:
             break
+    # Extra critic-only passes. The critic has its own torso, so the value loss has no
+    # gradient into the actor, and Adam skips parameters whose grad is None: the policy
+    # (and so the KL the loop above controls) is untouched.
+    value_extra: List[float] = []
+    for _ in range(cfg.value_epochs):
+        value_extra = []  # keep the last epoch's losses
+        order = rng.permutation(n)
+        for start in range(0, n, cfg.minibatch):
+            idx = torch.from_numpy(order[start:start + cfg.minibatch])
+            if len(idx) < max(cfg.minibatch // 4, 2):
+                continue
+            mb = {k: v[idx] for k, v in tensors.items()}
+            value_loss = 0.5 * (net.value(mb) - ret_all[idx]).pow(2).mean()
+            optimizer.zero_grad(set_to_none=True)
+            (cfg.vf_coef * value_loss).backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.max_grad_norm)
+            optimizer.step()
+            value_extra.append(value_loss.item())
     out = {k: float(np.mean(v)) if v else float("nan") for k, v in stats.items()}
     out["epochs"] = epochs_done
+    if value_extra:
+        out["value_loss_extra"] = float(np.mean(value_extra))
     return out
 
 

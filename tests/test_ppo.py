@@ -224,3 +224,48 @@ def test_tactic_counter_sees_heuristic_protect_and_fakeout():
     assert heur["protect"] > maxd["protect"]  # max-damage never chooses Protect over a damaging move
     assert maxd["switch"] == 0.0  # and never switches by choice
     assert abs(sum(heur[c] for c in ("attack", "protect", "fakeout", "speed", "status", "switch")) - 1) < 1e-9
+
+
+@needs_sim
+def test_value_epochs_leave_the_policy_unchanged(net):
+    """Critic-only epochs must not move the actor: same log-probs before and after."""
+    import copy
+
+    from champions_rl.rl.ppo import PPOConfig, Trajectory, collate, ppo_update
+
+    net = copy.deepcopy(net)  # the fixture is shared across tests; this one trains it
+    logging.disable(logging.WARNING)
+    teams = load_packed_teams(POOL)
+    rng = random.Random(0)
+    policy = TorchPolicy(net, greedy=False, seed=0)
+    trajs = {}
+
+    def learner(decisions):
+        out = policy.act(decisions, critic=True)
+        for j, d in enumerate(decisions):
+            step = {k: v[j] for k, v in out.obs.items()}
+            step.update(mask1=out.mask1[j], mask2=out.mask2[j], a1=out.a1[j], a2=out.a2[j], logp=out.logp[j])
+            trajs.setdefault((d.battle_id, d.side), Trajectory()).steps.append(step)
+        return out.actions
+
+    workers = [SimWorker()]
+    try:
+        env = SelfPlayEnv(workers, lambda: tuple(rng.sample(teams, 2)), battles_per_worker=4, max_battles=4)
+        run_policies(env, {"p1": learner, "p2": learner})
+    finally:
+        for w in workers:
+            w.close()
+    data = collate(list(trajs.values()))
+    n = len(data["a1"])
+    tensors = to_tensors(data, ACTOR_KEYS, torch.device("cpu"))
+    m1, m2 = torch.from_numpy(data["mask1"]), torch.from_numpy(data["mask2"])
+    a1, a2 = torch.from_numpy(data["a1"]).long(), torch.from_numpy(data["a2"]).long()
+    before, _ = net.evaluate_actions(tensors, a1, a2, m1, m2)
+    critic_before = [p.detach().clone() for p in net.critic_torso.parameters()]
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    out = ppo_update(net, opt, data, np.zeros(n, np.float32), np.ones(n, np.float32),
+                     PPOConfig(epochs=0, value_epochs=2, minibatch=64), np.random.default_rng(0))
+    after, _ = net.evaluate_actions(tensors, a1, a2, m1, m2)
+    assert torch.allclose(before, after)
+    assert "value_loss_extra" in out
+    assert any(not torch.equal(b, p) for b, p in zip(critic_before, net.critic_torso.parameters()))
