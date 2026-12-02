@@ -43,6 +43,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--month", default="2026-11")
     ap.add_argument("--rating", type=int, default=1500)
+    ap.add_argument("--usage-format", default=FORMAT_ID,
+                    help="format whose usage stats to sample from; teams are still validated "
+                         "for FORMAT_ID (e.g. M-C stats as a prior until M-D stats exist)")
     ap.add_argument("--usage", type=int, default=3000, help="teams sampled from usage stats")
     ap.add_argument("--mutants", type=int, default=2000, help="mutations of usage/paste teams")
     ap.add_argument("--mutation-ops", type=int, default=2)
@@ -54,8 +57,8 @@ def main() -> None:
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
-    stats = UsageStats.load(fetch_usage(args.month, FORMAT_ID, args.rating))
-    print(f"usage: {args.month} {FORMAT_ID}-{args.rating}, "
+    stats = UsageStats.load(fetch_usage(args.month, args.usage_format, args.rating))
+    print(f"usage: {args.month} {args.usage_format}-{args.rating}, "
           f"{stats.info.get('number of battles', '?')} battles, {len(stats.species)} species kept")
 
     records = []

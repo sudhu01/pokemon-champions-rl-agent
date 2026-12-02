@@ -15,7 +15,8 @@ from champions_rl.teams import TeamPool, import_pastes, validate_sets, write_tea
 from champions_rl.usage import (USAGE_DIR, SetBelief, UsageStats, _cap_to_total, mutate_team,
                                 sample_usage_team, to_id, usage_entry_for_set)
 
-USAGE_FILE = USAGE_DIR / "2026-11" / f"{FORMAT_ID}-1500.json"
+# Latest published stats (M-C, used as the prior until M-D stats exist).
+USAGE_FILE = USAGE_DIR / "2026-11" / "gen9championsvgc2026regmc-1500.json"
 needs_data = pytest.mark.skipif(
     not USAGE_FILE.exists() or not (DEX_DIR / "legal.json").exists()
     or not (SHOWDOWN_DIR / "dist" / "sim").exists(),

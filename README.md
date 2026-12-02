@@ -137,7 +137,7 @@ Checks (`tests/test_baselines.py`): the damage estimate against the Showdown ora
 
 ## Team pool
 
-`uv run python scripts/build_team_pool.py --month 2026-11` writes `data/teams/pool_<format>.jsonl` (one `{"packed", "export", "source"}` per line, ~40 s). Every team passes Showdown's validator (`showdown_tools/team_tools.js`). Load it with `TeamPool.from_file(path, source_weights={"usage": 0.5, "mutant": 0.35, "random": 0.15})`.
+`uv run python scripts/build_team_pool.py --month 2026-11 --usage-format gen9championsvgc2026regmc` writes `data/teams/pool_<format>.jsonl` (one `{"packed", "export", "source"}` per line, ~40 s). Every team passes Showdown's validator (`showdown_tools/team_tools.js`). Until Smogon publishes Reg M-D stats (December's file, early January), `--usage-format` samples from M-C usage while every team is still validated for the current format. Load it with `TeamPool.from_file(path, source_weights={"usage": 0.5, "mutant": 0.35, "random": 0.15})`.
 
 Sources:
 
