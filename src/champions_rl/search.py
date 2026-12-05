@@ -1,0 +1,446 @@
+"""One-turn lookahead on top of a trained battle model (evaluation only, for now).
+
+For each decision, `SearchPolicy`:
+1. takes our K most likely joint actions (slot 1, slot 2) under the policy network, and
+   the opponent's K most likely under the same network applied to the opponent's own view;
+2. plays every (ours, theirs) pair for one turn on copies of the live battle in the Node
+   worker (`search` op in sim_worker.js), `samples` times with different dice. Every pair
+   uses the same dice seeds, so the comparison between our candidates is paired;
+3. scores each resulting position: +1 / -1 / 0 if the battle ended, otherwise the critic,
+   from both players' sides where each has a real request (ours, and minus theirs);
+4. solves the K x K payoff table for our action (`mode`):
+     "prior" - best response to the opponent model's probabilities (renormalised over its K);
+     "nash"  - the zero-sum equilibrium (regret matching); we play its most likely action;
+     "maximin" - the action with the best worst case.
+
+Two information settings:
+  * perfect (default): the copies hold the opponent's true sets and the opponent model
+    reads the opponent's own view: an upper bound. Only the dice are unknown.
+  * fair (`fair=True`): for every sample the opponent's hidden information is drawn from
+    our view with the set-library belief (`sample_opponent`): sets for the Pokémon we've
+    seen keep everything revealed, unseen team-preview Pokémon fill the rest of the 4
+    brought. The worker builds that copy (`prepare` op), and the opponent model reads the
+    opponent's public view with the request from the sampled copy. Each sample then has its
+    own opponent candidates and payoff table; scores are averaged over samples.
+
+The search needs `Decision.worker` (set by SelfPlayEnv): the battle's worker is idle while
+the decision's batch waits for its answer.
+"""
+
+from __future__ import annotations
+
+import copy
+import random
+import time
+import zlib
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+
+from champions_rl.env.actions import Kind, build_mask, joint_mask2, to_choice
+from champions_rl.env.selfplay import Action, Decision
+from champions_rl.rl.network import ACTOR_KEYS, CRITIC_KEYS, NO_ACTION, ActorContext, BattleNet
+from champions_rl.rl.policy import TorchPolicy, to_tensors
+from champions_rl.env.belief_view import coherent, line_up, opponent_contexts, preview_context, speed_bounds
+from champions_rl.sim.bridge import TrackedBattle, feed_protocol, random_seed
+from champions_rl.sim.speed import known_item, to_id
+
+VALUE_KEYS = tuple(k for k in CRITIC_KEYS if k != "action_feats")
+MODES = ("prior", "nash", "maximin")
+
+Joint = Tuple[int, int, float]  # (a1, a2, log P)
+
+
+def _select(ctx: ActorContext, rows: torch.Tensor) -> ActorContext:
+    return ActorContext(ctx.tokens[rows], ctx.glob[rows], ctx.move_h[rows], ctx.targets[rows],
+                        ctx.action_feats[rows])
+
+
+@torch.no_grad()
+def top_joint(net: BattleNet, ctx: ActorContext, decisions: Sequence[Decision], k: int) -> List[List[Joint]]:
+    """The k most likely (a1, a2) per decision, best first, with log P(a1) + log P(a2 | a1)."""
+    mask1 = np.stack([d.mask.masks[0] for d in decisions])  # type: ignore[union-attr]
+    mask2_raw = np.stack([d.mask.masks[1] for d in decisions])  # type: ignore[union-attr]
+    exclusive = np.array([d.mask.pass_exclusive for d in decisions])  # type: ignore[union-attr]
+    l1, h1 = net.slot_logits(ctx, 0, torch.from_numpy(mask1))
+    lp1 = torch.log_softmax(l1, -1).numpy()
+    rows, firsts = [], []
+    for j in range(len(decisions)):
+        legal = np.flatnonzero(mask1[j])
+        for a1 in legal[np.argsort(-lp1[j, legal])][:k]:
+            rows.append(j)
+            firsts.append(int(a1))
+    rows_np, firsts_np = np.array(rows), np.array(firsts)
+    m2 = joint_mask2(mask2_raw[rows_np], firsts_np, exclusive[rows_np])
+    keep = m2.any(axis=1)
+    rows_np, firsts_np, m2 = rows_np[keep], firsts_np[keep], m2[keep]
+    r = torch.from_numpy(rows_np)
+    l2, _ = net.slot_logits(_select(ctx, r), 1, torch.from_numpy(m2), h1[r, torch.from_numpy(firsts_np)])
+    lp2 = torch.log_softmax(l2, -1).numpy()
+    out: List[List[Joint]] = [[] for _ in decisions]
+    for i, (j, a1) in enumerate(zip(rows_np, firsts_np)):
+        legal = np.flatnonzero(m2[i])
+        for a2 in legal[np.argsort(-lp2[i, legal])][:k]:
+            out[j].append((int(a1), int(a2), float(lp1[j, a1] + lp2[i, a2])))
+    return [sorted(c, key=lambda x: -x[2])[:k] for c in out]
+
+
+def solve_zero_sum(m: np.ndarray, iters: int = 2000) -> Tuple[np.ndarray, np.ndarray]:
+    """Equilibrium of the zero-sum game m (row player maximises), by regret matching
+    (average strategies). Returns (row strategy, column strategy)."""
+    n_r, n_c = m.shape
+    reg_r, reg_c = np.zeros(n_r), np.zeros(n_c)
+    sum_r, sum_c = np.zeros(n_r), np.zeros(n_c)
+    for _ in range(iters):
+        pos_r, pos_c = np.maximum(reg_r, 0), np.maximum(reg_c, 0)
+        x = pos_r / pos_r.sum() if pos_r.sum() > 0 else np.full(n_r, 1 / n_r)
+        y = pos_c / pos_c.sum() if pos_c.sum() > 0 else np.full(n_c, 1 / n_c)
+        sum_r += x
+        sum_c += y
+        u_r = m @ y  # row payoffs against y
+        u_c = -(x @ m)  # column payoffs against x
+        reg_r += u_r - x @ u_r
+        reg_c += u_c - y @ u_c
+    return sum_r / iters, sum_c / iters
+
+
+def clone_view(view: TrackedBattle) -> TrackedBattle:
+    return copy.deepcopy(view, {id(view.logger): view.logger})
+
+
+def _waiting(view: TrackedBattle) -> bool:
+    req = view.last_request or {}
+    return not req or bool(req.get("wait")) or bool(req.get("teamPreview")) or bool(getattr(view, "_wait", False))
+
+
+class _Leaf:
+    __slots__ = ("d", "i", "j", "s", "value", "persp")
+
+    def __init__(self, d: int, i: int, j: int, s: int):
+        self.d, self.i, self.j, self.s = d, i, j, s
+        self.value: Optional[float] = None
+        self.persp: List[Tuple[int, float]] = []  # (index into the critic batch, sign)
+
+
+class _View:
+    """What `ObsEncoder.encode_batch(critic=True)` reads from a decision."""
+
+    __slots__ = ("view", "other_view", "kind")
+
+    def __init__(self, view: TrackedBattle, other_view: TrackedBattle):
+        self.view, self.other_view = view, other_view
+        self.kind = Kind.SWITCH if (view.last_request or {}).get("forceSwitch") else Kind.MOVE
+
+
+class SearchPolicy(TorchPolicy):
+    def __init__(self, net: BattleNet, encoder: Any, featurizer: Any, k_ours: int = 4, k_theirs: int = 4,
+                 samples: int = 2, mode: str = "prior", seed: int = 0, fair: bool = False):
+        super().__init__(net, encoder, featurizer, greedy=True, seed=seed)
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}")
+        self.fair = fair
+        self.belief = getattr(encoder, "belief", None)
+        if fair and not coherent(self.belief):
+            raise ValueError("fair search samples opponent sets from the set-library belief (LibraryBelief)")
+        self.k_ours, self.k_theirs, self.samples, self.mode, self.seed = k_ours, k_theirs, samples, mode, seed
+        self.stats = {"decisions": 0, "leaves": 0, "changed": 0, "rejected": 0, "seconds": 0.0,
+                      "sim_seconds": 0.0, "value_seconds": 0.0, "forced": 0, "failed_samples": 0}
+
+    # --- network passes ---------------------------------------------------------------
+
+    @torch.no_grad()
+    def _our_context(self, decisions: Sequence[Decision]) -> Tuple[ActorContext, Optional[torch.Tensor]]:
+        """Actor context with this policy's memory, and the new memory states."""
+        obs = self.observe(decisions, critic=False)
+        ctx = self.net.actor_context(to_tensors(obs, ACTOR_KEYS, self.device))
+        if not self.net.cfg.memory:
+            return ctx, None
+        n = len(decisions)
+        self.calls += 1
+        h = self.net.initial_state(n, self.device)
+        prev_a1 = np.full(n, NO_ACTION, dtype=np.int64)
+        prev_a2 = np.full(n, NO_ACTION, dtype=np.int64)
+        for j, d in enumerate(decisions):
+            state = self.memory.get((d.battle_id, d.side))
+            if state is not None:
+                h[j], prev_a1[j], prev_a2[j] = state[0], state[1], state[2]
+        x = self.net.memory_input(ctx, torch.from_numpy(prev_a1), torch.from_numpy(prev_a2))
+        h = self.net.memory_step(x, h)
+        return self.net.with_memory(ctx, h), h
+
+    @torch.no_grad()
+    def _their_context(self, decisions: Sequence[Decision]) -> ActorContext:
+        """The opponent model: the same network on the opponent's view, memoryless."""
+        obs = self.observe(decisions, critic=False)
+        ctx = self.net.actor_context(to_tensors(obs, ACTOR_KEYS, self.device))
+        if self.net.cfg.memory:
+            n = len(decisions)
+            no = torch.full((n,), NO_ACTION, dtype=torch.long)
+            h = self.net.memory_step(self.net.memory_input(ctx, no, no), self.net.initial_state(n, self.device))
+            ctx = self.net.with_memory(ctx, h)
+        return ctx
+
+    @torch.no_grad()
+    def _values(self, views: List[_View]) -> np.ndarray:
+        out = []
+        for i in range(0, len(views), 512):
+            obs = self.encoder.encode_batch(views[i:i + 512], critic=True)
+            out.append(self.net.value(to_tensors(obs, VALUE_KEYS, self.device)).numpy())
+        return np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
+
+    # --- the policy -------------------------------------------------------------------
+
+    def _opponent_decision(self, d: Decision) -> Optional[Decision]:
+        other = d.other_view
+        if _waiting(other):
+            return None
+        req = other.last_request
+        alive = [m is not None for m in other.opponent_active_pokemon] if other.opponent_role else [True, True]
+        mask = build_mask(req, alive)
+        if mask.auto:
+            return None
+        kind = Kind.SWITCH if req.get("forceSwitch") else Kind.MOVE
+        side = "p2" if d.side == "p1" else "p1"
+        return Decision(d.battle_id, side, kind, other, d.view, mask, other.turn)
+
+    def _seeds(self, d: Decision) -> List[str]:
+        key = f"{self.seed}|{d.battle_id}|{d.side}|{d.turn}|{(d.request or {}).get('rqid')}"
+        rng = random.Random(zlib.crc32(key.encode()))
+        return [random_seed(rng) for _ in range(self.samples)]
+
+    def _det_rng(self, d: Decision, s: int) -> random.Random:
+        key = f"{self.seed}|det|{d.battle_id}|{d.side}|{d.turn}|{(d.request or {}).get('rqid')}|{s}"
+        return random.Random(zlib.crc32(key.encode()))
+
+    def _fair_opponents(self, decisions: Sequence[Decision], active: List[int]) -> Dict[Tuple[int, int], Optional[Decision]]:
+        """Per (decision, sample): sample the opponent's hidden sets from our view, store that
+        copy in the worker (`prepare`), and build the opponent model's decision from it."""
+        out: Dict[Tuple[int, int], Optional[Decision]] = {}
+        commands: Dict[int, Tuple[Any, List[Dict[str, Any]], List[Tuple[int, int]]]] = {}
+        for n in active:
+            d = decisions[n]
+            other = "p2" if d.side == "p1" else "p1"
+            for s in range(self.samples):
+                det = sample_opponent(d.view, self.belief, self._det_rng(d, s))
+                w = commands.setdefault(id(d.worker), (d.worker, [], []))
+                w[1].append({"op": "prepare", "id": d.battle_id, "key": f"s{s}", "side": other, **det})
+                w[2].append((n, s))
+        for worker, cmds, keys in commands.values():
+            for resp, (n, s) in zip(worker.request(cmds), keys):
+                d = decisions[n]
+                if resp.get("failed"):
+                    self.stats["failed_samples"] += 1
+                    continue  # no copy for this sample: it's left out
+                req = resp.get("request")
+                if not req or req.get("wait") or req.get("teamPreview"):
+                    out[(n, s)] = None
+                    continue
+                other_view = d.other_view
+                alive = ([m is not None for m in other_view.opponent_active_pokemon] if other_view.opponent_role
+                         else [True, True])
+                mask = build_mask(req, alive)
+                if mask.auto:
+                    out[(n, s)] = None
+                    continue
+                kind = Kind.SWITCH if req.get("forceSwitch") else Kind.MOVE
+                side = "p2" if d.side == "p1" else "p1"
+                out[(n, s)] = Decision(d.battle_id, side, kind, _RequestView(other_view, req), d.view, mask,
+                                       other_view.turn)
+        return out
+
+    def __call__(self, decisions: Sequence[Decision]) -> List[Action]:
+        if not decisions:
+            return []
+        t0 = time.perf_counter()
+        for d in decisions:
+            if d.kind == Kind.TEAMPREVIEW or d.mask is None or d.worker is None:
+                raise ValueError("SearchPolicy needs move/switch decisions from SelfPlayEnv (Decision.worker)")
+        ctx, h = self._our_context(decisions)
+        ours = top_joint(self.net, ctx, decisions, self.k_ours)
+        active = [n for n in range(len(decisions)) if len(ours[n]) > 1]  # others have nothing to choose
+
+        # The opponent's decision per (decision, sample): its own (perfect information), or
+        # rebuilt from a sampled copy (fair).
+        if self.fair:
+            opp = self._fair_opponents(decisions, active)
+        else:
+            opp = {}
+            for n in active:
+                o = self._opponent_decision(decisions[n])
+                for s in range(self.samples):
+                    opp[(n, s)] = o
+        theirs: Dict[Tuple[int, int], List[Optional[Joint]]] = {k: [None] for k in opp}
+        unique: Dict[int, Decision] = {id(o): o for o in opp.values() if o is not None}
+        if unique:
+            dec = list(unique.values())
+            cands = dict(zip(unique, top_joint(self.net, self._their_context(dec), dec, self.k_theirs)))
+            for k, o in opp.items():
+                if o is not None:
+                    theirs[k] = cands[id(o)]  # type: ignore[assignment]
+
+        # Leaves, one search command per decision, grouped by worker.
+        leaves: List[_Leaf] = []
+        commands: Dict[int, Tuple[Any, List[Dict[str, Any]], List[List[_Leaf]]]] = {}
+        for n in active:
+            d = decisions[n]
+            other = "p2" if d.side == "p1" else "p1"
+            seeds = self._seeds(d)
+            spec, mine = [], []
+            for s, seed in enumerate(seeds):
+                if (n, s) not in opp:
+                    continue  # its copy couldn't be built
+                o = opp[(n, s)]
+                for i, (a1, a2, _) in enumerate(ours[n]):
+                    for j, t in enumerate(theirs[(n, s)]):
+                        leaf: Dict[str, Any] = {d.side: to_choice(d.mask, a1, a2), "seed": seed}  # type: ignore[arg-type]
+                        if t is not None:
+                            leaf[other] = to_choice(o.mask, t[0], t[1])  # type: ignore[union-attr]
+                        if self.fair:
+                            leaf["snapshot"] = f"s{s}"
+                        spec.append(leaf)
+                        mine.append(_Leaf(n, i, j, s))
+            w = commands.setdefault(id(d.worker), (d.worker, [], []))
+            w[1].append({"op": "search", "id": d.battle_id, "leaves": spec})
+            w[2].append(mine)
+            leaves.extend(mine)
+
+        t_sim = time.perf_counter()
+        views: List[_View] = []
+        for worker, cmds, groups in commands.values():
+            for resp, group in zip(worker.request(cmds), groups):
+                for leaf, out in zip(group, resp["leaves"]):
+                    d = decisions[leaf.d]
+                    other = "p2" if d.side == "p1" else "p1"
+                    if not out["ok"]:
+                        self.stats["rejected"] += 1
+                        leaf.value = float("nan")
+                        continue
+                    if out["ended"]:
+                        winner = out["winner"]
+                        names = {d.side: d.view.player_username, other: d.other_view.player_username}
+                        leaf.value = 0.0 if not winner else (1.0 if winner == names[d.side] else -1.0)
+                        continue
+                    us, them = clone_view(d.view), clone_view(d.other_view)
+                    feed_protocol(us, out[d.side])
+                    feed_protocol(them, out[other])
+                    if not _waiting(us):
+                        leaf.persp.append((len(views), 1.0))
+                        views.append(_View(us, them))
+                    if not _waiting(them):
+                        leaf.persp.append((len(views), -1.0))
+                        views.append(_View(them, us))
+        t_val = time.perf_counter()
+        values = self._values(views)
+        for leaf in leaves:
+            if leaf.value is None:
+                leaf.value = float(np.mean([sign * values[k] for k, sign in leaf.persp])) if leaf.persp else 0.0
+        t_end = time.perf_counter()
+
+        # Payoff tables, one per (decision, sample) -> actions.
+        tables: Dict[Tuple[int, int], np.ndarray] = {}
+        for leaf in leaves:
+            key = (leaf.d, leaf.s)
+            m = tables.get(key)
+            if m is None:
+                m = tables[key] = np.zeros((len(ours[leaf.d]), len(theirs[key])))
+            m[leaf.i, leaf.j] = leaf.value
+        actions: List[Action] = []
+        for n, d in enumerate(decisions):
+            best = 0
+            if n in active:
+                per_sample = [(tables[(n, s)], theirs[(n, s)]) for s in range(self.samples) if (n, s) in tables]
+                best = self._choose(per_sample) if per_sample else 0
+                self.stats["changed"] += best != 0
+            else:
+                self.stats["forced"] += 1
+            a1, a2, _ = ours[n][best]
+            actions.append((a1, a2))
+            if h is not None:
+                self.memory[(d.battle_id, d.side)] = [h[n], a1, a2, self.calls]
+        if h is not None and self.calls % 500 == 0:
+            cutoff = self.calls - 5000
+            for key in [k for k, v in self.memory.items() if v[3] < cutoff]:
+                del self.memory[key]
+        self.stats["decisions"] += len(decisions)
+        self.stats["leaves"] += len(leaves)
+        self.stats["sim_seconds"] += t_val - t_sim
+        self.stats["value_seconds"] += t_end - t_val
+        self.stats["seconds"] += time.perf_counter() - t0
+        return actions
+
+    def _choose(self, per_sample: List[Tuple[np.ndarray, List[Optional[Joint]]]]) -> int:
+        """Our action from each sample's payoff table [ours, theirs] (averaged over samples).
+        A rejected leaf (NaN) rules out our action; a column with no valid leaf scores 0."""
+        scores = []
+        for m, theirs in per_sample:
+            bad_col = np.all(np.isnan(m), axis=0)
+            m = np.where(bad_col[None, :], 0.0, m)
+            m = np.where(np.isnan(m), -10.0, m)
+            if theirs[0] is None:
+                q = np.ones(1)
+            else:
+                q = np.exp(np.array([t[2] for t in theirs]))  # type: ignore[index]
+                q = q / q.sum()
+            if m.shape[1] == 1 or self.mode == "prior":
+                scores.append(m @ q)
+            elif self.mode == "maximin":
+                scores.append(m.min(axis=1))
+            else:
+                x, _ = solve_zero_sum(m)
+                scores.append(x)
+        return int(np.argmax(np.mean(scores, axis=0)))
+
+
+class _RequestView:
+    """The opponent's own view with its request replaced by the one from a sampled copy:
+    what the opponent model reads in fair search. Everything else is the opponent's
+    public knowledge (what it has seen of us)."""
+
+    def __init__(self, view: TrackedBattle, request: Dict[str, Any]):
+        object.__setattr__(self, "_view", view)
+        object.__setattr__(self, "last_request", request)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._view, name)
+
+
+def sample_opponent(view: TrackedBattle, belief: Any, rng: random.Random) -> Dict[str, Any]:
+    """One guess at the opponent's hidden information from our view, for `prepare`.
+
+    "seen": per Pokémon we've seen, a whole set from the belief that keeps everything
+    revealed (moves, the original item, the ability) and fits the speed order; item /
+    ability are None where revealed (the copy keeps the real one) and HP is our view's
+    fraction. "hidden": sets for the team-preview Pokémon not seen yet, drawn without
+    replacement to fill the 4 brought. Items follow Item Clause."""
+    seen_out: Dict[str, Dict[str, Any]] = {}
+    seen = view._opponent_team
+    known = {ident: known_item(view, ident, mon) for ident, mon in seen.items()}
+    used = [i for i in known.values() if i]
+    for ident, mon in seen.items():
+        forme = view.formes.get(ident) or mon.species
+        ability = to_id(mon.ability) if mon.ability else None
+        s = belief.sample_set(forme, tuple(mon.moves), item=known[ident], ability=ability,
+                              context=preview_context(belief, view, ident) or None,
+                              speed=speed_bounds(view, ident, forme), rng=rng, avoid_items=used)
+        if s is None:
+            continue  # no library data for the species: it keeps its real set
+        if not known[ident] and s["item"]:
+            used.append(s["item"])
+        seen_out[ident] = {"moves": s["moves"], "item": None if known[ident] else s["item"],
+                           "ability": None if ability else s["ability"], "nature": s["nature"], "evs": s["evs"],
+                           "hp": float(mon.current_hp_fraction)}
+    preview = view.teampreview_opponent_team[:6]
+    taken = set(line_up(view).values())
+    unseen = [r for r in range(len(preview)) if r not in taken]
+    contexts = opponent_contexts(belief, view)
+    hidden = []
+    for r in rng.sample(unseen, min(max(0, 4 - len(seen)), len(unseen))):
+        s = belief.sample_set(preview[r].species, context=contexts[r] or None, rng=rng, avoid_items=used)
+        if s is None:
+            continue
+        if s["item"]:
+            used.append(s["item"])
+        hidden.append({"species": s["species"], "moves": s["moves"], "item": s["item"], "ability": s["ability"],
+                       "nature": s["nature"], "evs": s["evs"]})
+    return {"seen": seen_out, "hidden": hidden}
