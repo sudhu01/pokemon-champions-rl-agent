@@ -11,8 +11,10 @@ Three users:
     each species' own distributions). These stand in for real teams: pokebase.app's team
     listings are disallowed in its robots.txt, so we don't scrape them.
   * `mutate_team`         perturbs an existing team (move / item / ability / spread / member).
-  * `SetBelief`           the opponent-set prior, updated as moves, items and abilities
-    are revealed in battle.
+  * `SetBelief`           the independent opponent-set belief: each part of a set on its
+    own, updated only by revealed moves. Kept so checkpoints trained with it still
+    evaluate as trained; new runs use the coherent `setlib.LibraryBelief` (`load_belief`
+    with a library path), which also drives the coherent team generator.
 
 All sampled or mutated teams must still pass Showdown's validator
 (`showdown_tools/team_tools.js validate`, wrapped by `champions_rl.teams.validate_sets`).
@@ -33,6 +35,31 @@ from champions_rl.config import DATA_DIR, DEX_DIR, FORMAT_ID
 USAGE_DIR = DATA_DIR / "usage"
 STATS = ("hp", "atk", "def", "spa", "spd", "spe")
 STATS_URL = "https://www.smogon.com/stats/{month}/chaos/{format_id}-{rating}.json"
+
+# The opponent-set prior the battle model uses. Reg M-D stats (expected early January
+# 2027) replace these M-C ones; a model trained with one prior should be evaluated with it.
+BELIEF_MONTH = "2026-11"
+BELIEF_FORMAT = "gen9championsvgc2026regmc"
+BELIEF_RATING = 1500
+
+# nature -> (raised stat, lowered stat); neutral natures are absent.
+NATURES = {
+    "Lonely": ("atk", "def"), "Brave": ("atk", "spe"), "Adamant": ("atk", "spa"), "Naughty": ("atk", "spd"),
+    "Bold": ("def", "atk"), "Relaxed": ("def", "spe"), "Impish": ("def", "spa"), "Lax": ("def", "spd"),
+    "Timid": ("spe", "atk"), "Hasty": ("spe", "def"), "Jolly": ("spe", "spa"), "Naive": ("spe", "spd"),
+    "Modest": ("spa", "atk"), "Mild": ("spa", "def"), "Quiet": ("spa", "spe"), "Rash": ("spa", "spd"),
+    "Calm": ("spd", "atk"), "Gentle": ("spd", "def"), "Sassy": ("spd", "spe"), "Careful": ("spd", "spa"),
+}
+
+
+def spread_stats(base: Dict[str, int], nature: str, sp: Dict[str, int]) -> Dict[str, float]:
+    """Level-50 stats in Champions: base + 20 + Stat Points (HP: base + 75 + SP), times nature."""
+    plus, minus = NATURES.get(nature, ("", ""))
+    out = {"hp": float(base["hp"] + 75 + sp.get("hp", 0))}
+    for s in STATS[1:]:
+        mult = 1.1 if s == plus else 0.9 if s == minus else 1.0
+        out[s] = float(int((base[s] + 20 + sp.get(s, 0)) * mult))
+    return out
 
 
 def to_id(text: str) -> str:
@@ -284,6 +311,10 @@ class SetPosterior:
     items: Dict[str, float]
     abilities: Dict[str, float]
     spreads: List[Tuple[str, Dict[str, int], float]]
+    # Filled by setlib.LibraryBelief (the coherent belief); empty for the independent one.
+    natures: Dict[str, float] = field(default_factory=dict)
+    stats: Optional[Dict[str, float]] = None  # expected level-50 stats given the evidence
+    sets: List[Tuple[Tuple[str, ...], float]] = field(default_factory=list)  # likeliest whole movesets
 
 
 class SetBelief:
@@ -297,13 +328,41 @@ class SetBelief:
 
     def __init__(self, stats: UsageStats):
         self.stats = stats
+        self._cache: Dict[tuple, Optional[SetPosterior]] = {}
+        self._stats_cache: Dict[str, Optional[Dict[str, float]]] = {}
 
     def posterior(self, species: str, revealed_moves: Iterable[str] = (),
                   item: Optional[str] = None, ability: Optional[str] = None) -> Optional[SetPosterior]:
+        """Cached: callers must not modify the result."""
+        revealed = frozenset(to_id(m) for m in revealed_moves)
+        key = (species, revealed, item, ability)
+        if key in self._cache:
+            return self._cache[key]
+        if len(self._cache) > 200_000:
+            self._cache.clear()
+        post = self._cache[key] = self._posterior(species, revealed, item, ability)
+        return post
+
+    def expected_stats(self, species: str, base: Dict[str, int]) -> Optional[Dict[str, float]]:
+        """Stats averaged over the species' usage spreads (None without usage data)."""
+        if species in self._stats_cache:
+            return self._stats_cache[species]
+        sp = self.stats.get(species)
+        out = None
+        if sp is not None and sp.spreads and base:
+            total = sum(p for *_, p in sp.spreads)
+            out = {s: 0.0 for s in STATS}
+            for nature, evs, p in sp.spreads:
+                for s, v in spread_stats(base, nature, evs).items():
+                    out[s] += v * p / total
+        self._stats_cache[species] = out
+        return out
+
+    def _posterior(self, species: str, revealed: frozenset, item: Optional[str],
+                   ability: Optional[str]) -> Optional[SetPosterior]:
         sp = self.stats.get(species)
         if sp is None:
             return None
-        revealed = {to_id(m) for m in revealed_moves}
         slots = max(4 - len(revealed), 0)
         rest = {m: p for m, p in sp.moves.items() if m not in revealed}
         moves = {m: 1.0 for m in revealed}
@@ -311,6 +370,23 @@ class SetBelief:
         items = {to_id(item): 1.0} if item else dict(sp.items)
         abilities = {to_id(ability): 1.0} if ability else dict(sp.abilities)
         return SetPosterior(moves=moves, items=items, abilities=abilities, spreads=list(sp.spreads))
+
+
+def load_belief(month: str = BELIEF_MONTH, format_id: str = BELIEF_FORMAT, rating: int = BELIEF_RATING,
+                library: Optional[str] = None, download: bool = True):
+    """The opponent-set belief. With `library` (a set-library JSON, see setlib.py) it is
+    the coherent `setlib.LibraryBelief`; without, the independent `SetBelief` from one
+    chaos file (downloaded once if missing), which older checkpoints were trained with."""
+    if library:
+        from champions_rl.setlib import load_library_belief  # setlib imports this module
+
+        return load_library_belief(Path(library))
+    path = USAGE_DIR / month / f"{format_id}-{rating}.json"
+    if not path.exists():
+        if not download:
+            raise FileNotFoundError(path)
+        path = fetch_usage(month, format_id, rating)
+    return SetBelief(UsageStats.load(path))
 
 
 def _cap_to_total(weights: Dict[str, float], total: float) -> Dict[str, float]:

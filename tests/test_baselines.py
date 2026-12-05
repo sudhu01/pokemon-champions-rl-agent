@@ -127,7 +127,7 @@ def test_baselines_legal_and_stronger_than_random(teams, caplog):
     try:
         results = {name: evaluate(suite, make_baseline(name, seed=1), RandomPolicy(seed=2), workers,
                                   (name, "random"))
-                   for name in ("maxdamage", "heuristic")}
+                   for name in ("maxdamage", "heuristic", "cautious", "pivot", "speedcontrol")}
     finally:
         for w in workers:
             w.close()

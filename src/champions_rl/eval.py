@@ -81,6 +81,7 @@ class MatchResult:
     seconds: float = 0.0
     stats: Dict[str, int] = field(default_factory=dict)  # env counters summed over both seatings
     tactics: Dict[str, Dict[str, float]] = field(default_factory=dict)  # "a"/"b" -> TacticCounter rates
+    replays: List[Tuple[int, str, List[str]]] = field(default_factory=list)  # (matchup, A's side, log)
 
     @property
     def score(self) -> float:
@@ -108,9 +109,11 @@ def _battle_index(view: TrackedBattle) -> int:
 
 
 def play_suite(suite: EvalSuite, policies: Dict[str, Policy], workers: Sequence[SimWorker],
-               battles_per_worker: int = 16) -> Tuple[List[Optional[str]], List[int], Dict[str, int]]:
+               battles_per_worker: int = 16, logs: Optional[Dict[int, List[str]]] = None,
+               n_logs: int = 0) -> Tuple[List[Optional[str]], List[int], Dict[str, int]]:
     """Play every matchup once with `policies` ("p1"/"p2" -> policy). Returns the winners
-    ("p1", "p2", or None for a tie) and turn counts in suite order, and the env counters."""
+    ("p1", "p2", or None for a tie) and turn counts in suite order, and the env counters.
+    The protocol logs of the first `n_logs` matchups go into `logs` (matchup -> lines)."""
     matchups = suite.matchups
     team_iter = iter(m.teams for m in matchups)
 
@@ -120,8 +123,12 @@ def play_suite(suite: EvalSuite, policies: Dict[str, Policy], workers: Sequence[
 
     env = SelfPlayEnv(list(workers), lambda: next(team_iter), battles_per_worker=battles_per_worker,
                       max_battles=len(matchups), teampreview=teampreview,
-                      seeds=[m.seed for m in matchups], id_prefix=_ID_PREFIX)
+                      seeds=[m.seed for m in matchups], id_prefix=_ID_PREFIX,
+                      export_logs=n_logs)
     finished = run_policies(env, policies)
+    if logs is not None:
+        for bid, lines in env.logs.items():
+            logs[int(bid[len(_ID_PREFIX):])] = lines
     winners: List[Optional[str]] = [None] * len(matchups)
     turns = [0] * len(matchups)
     for f in finished:
@@ -139,9 +146,11 @@ def evaluate(
     workers: Sequence[SimWorker],
     names: Tuple[str, str] = ("A", "B"),
     battles_per_worker: int = 16,
+    replays: int = 0,
 ) -> MatchResult:
     """Play every matchup of `suite` twice, A as p1 then A as p2. Scores are A's.
-    The result also carries how often each side used each tactic (`champions_rl.tactics`)."""
+    The result also carries how often each side used each tactic (`champions_rl.tactics`),
+    and the protocol logs of both games of the first `replays` matchups."""
     from champions_rl.tactics import TacticCounter
 
     t0 = time.perf_counter()
@@ -150,8 +159,11 @@ def evaluate(
     wins = losses = ties = 0
     all_turns: List[int] = []
     stats: Dict[str, int] = {}
+    kept: List[Tuple[int, str, List[str]]] = []
     for a_side, policies in (("p1", {"p1": a, "p2": b}), ("p2", {"p1": b, "p2": a})):
-        winners, turns, env_stats = play_suite(suite, policies, workers, battles_per_worker)
+        logs: Dict[int, List[str]] = {}
+        winners, turns, env_stats = play_suite(suite, policies, workers, battles_per_worker, logs, replays)
+        kept.extend((i, a_side, logs[i]) for i in sorted(logs))
         all_turns.extend(turns)
         for k, v in env_stats.items():
             stats[k] = stats.get(k, 0) + v
@@ -168,6 +180,7 @@ def evaluate(
         a=names[0], b=names[1], games=2 * len(suite), wins=wins, losses=losses, ties=ties,
         mean_turns=sum(all_turns) / max(len(all_turns), 1), pair_scores=scores,
         seconds=time.perf_counter() - t0, stats=stats, tactics={"a": a.rates(), "b": b.rates()},
+        replays=sorted(kept),
     )
 
 

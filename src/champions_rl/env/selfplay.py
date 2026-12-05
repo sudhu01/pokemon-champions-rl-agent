@@ -21,6 +21,10 @@ decisions (see actions.py), an int in [0, 90) for team preview. By default team 
 is picked uniformly at random inside the env and never shown (the battle model trains
 on random selections); pass `teampreview="agent"` to receive TEAMPREVIEW decisions.
 
+`teams` may also return a `Matchup` instead of a (p1, p2) pair: it can fix the battle
+seed and each side's team-preview pick, and it comes back on the battle's `Finished`
+(and in `env.matchups` while the battle runs). Paired games use this (rl/trainer.py).
+
 Rewards are left to the trainer: each `Finished` says who won. A side's trajectory is
 its decisions for one battle id, in order, and ends when that battle finishes.
 
@@ -63,10 +67,25 @@ class Decision:
     other_view: TrackedBattle  # the opponent's own view: for the critic's full state only
     mask: Optional[ActionMask]  # None for team preview (all 90 picks are legal)
     turn: int
+    # The worker hosting this battle. It is idle until the decision's batch is answered, so
+    # a policy may send it extra commands meanwhile (search.py's lookahead does).
+    worker: Optional[SimWorker] = field(default=None, repr=False, compare=False)
 
     @property
     def request(self) -> Dict[str, Any]:
         return self.view.last_request
+
+
+@dataclass
+class Matchup:
+    """What `teams` may return for a new battle instead of a (p1, p2) pair."""
+
+    p1: str  # packed teams
+    p2: str
+    seed: Optional[str] = None  # simulator seed (None: the env draws one)
+    picks: Optional[Dict[str, int]] = None  # side -> 90-way team-preview index, used in "random" mode
+    pair: Optional[int] = None  # caller's bookkeeping: which pair of games ...
+    game: int = 0  # ... and which game of it
 
 
 @dataclass
@@ -75,6 +94,7 @@ class Finished:
     winner: Optional[str]  # "p1", "p2", or None for a tie
     turns: int
     views: Dict[str, TrackedBattle]
+    matchup: Optional[Matchup] = None
 
     def reward(self, side: str) -> float:
         """+1 win, -1 loss, 0 tie."""
@@ -126,6 +146,7 @@ class SelfPlayEnv:
         format_id: str = FORMAT_ID,
         id_prefix: str = "b",
         seeds: Optional[Iterable[str]] = None,
+        export_logs: int = 0,
     ):
         """
         teams: returns (p1 packed team, p2 packed team) for each new battle.
@@ -135,6 +156,8 @@ class SelfPlayEnv:
         seeds: simulator seeds for the battles in start order (default: drawn from `seed`).
             With `teams` and a `teampreview` function that are fixed too, this replays
             the same battles, which is what the evaluation suite relies on.
+        export_logs: keep the omniscient protocol log of the first this-many battles (by
+            start order) in `self.logs` (battle id -> lines), e.g. to write replays.
         """
         install_champions_dex()
         self.lanes = [_Lane(w) for w in ([workers] if isinstance(workers, SimWorker) else workers)]
@@ -147,6 +170,9 @@ class SelfPlayEnv:
         self.rng = random.Random(seed)
         self._seeds: Optional[Iterator[str]] = iter(seeds) if seeds is not None else None
         self.started = 0
+        self.export_logs = export_logs
+        self.logs: Dict[str, List[str]] = {}
+        self.matchups: Dict[str, Matchup] = {}  # live battle id -> its Matchup (when `teams` gave one)
         self.stats = {"decisions": 0, "auto": 0, "invalid": 0, "unavailable": 0, "parse_failures": 0,
                       "finished": 0}
         self._next_lane = 0
@@ -230,10 +256,17 @@ class SelfPlayEnv:
         while len(lane.live) < self.battles_per_worker and (
                 self.max_battles is None or self.started < self.max_battles):
             battle_seed = next(self._seeds) if self._seeds is not None else random_seed(self.rng)
+            got = self.teams()
+            if isinstance(got, Matchup):
+                p1, p2 = got.p1, got.p2
+                battle_seed = got.seed or battle_seed
+            else:
+                p1, p2 = got
             battle = _Battle(f"{self.id_prefix}{self.started}", battle_seed, self.format_id)
             self.started += 1
             lane.live[battle.id] = battle
-            p1, p2 = self.teams()
+            if isinstance(got, Matchup):
+                self.matchups[battle.id] = got
             lane.outbox.append({
                 "op": "start", "id": battle.id, "format": self.format_id, "seed": battle.seed,
                 "p1": {"name": battle.names["p1"], "team": p1},
@@ -245,6 +278,9 @@ class SelfPlayEnv:
         lane.in_flight = False
         decisions: List[Decision] = []
         for resp in lane.worker.receive():
+            if "log" in resp and "inputlog" in resp:
+                self.logs[resp["id"]] = resp["log"]
+                continue
             battle = lane.live.get(resp.get("id", ""))
             if battle is None or "p1" not in resp:
                 continue  # close acknowledgements
@@ -258,14 +294,18 @@ class SelfPlayEnv:
                 if isinstance(decision, str):
                     lane.outbox.append(self._command(battle.id, side, decision))
                 else:
+                    decision.worker = lane.worker
                     decisions.append(decision)
             if resp.get("ended"):
                 name = resp.get("winner") or ""
                 winner = next((s for s in SIDES if battle.names[s] == name), None)
-                lane.finished.append(Finished(battle.id, winner, battle.views["p1"].turn, battle.views))
+                lane.finished.append(Finished(battle.id, winner, battle.views["p1"].turn, battle.views,
+                                              self.matchups.pop(battle.id, None)))
                 self.stats["finished"] += 1
                 del lane.live[battle.id]
-                lane.outbox.append({"op": "close", "id": battle.id})
+                index = int(battle.id[len(self.id_prefix):])
+                op = "export" if index < self.export_logs else "close"
+                lane.outbox.append({"op": op, "id": battle.id})
                 self._top_up(lane)
         self.stats["decisions"] += len(decisions)
         return decisions
@@ -296,7 +336,8 @@ class SelfPlayEnv:
             if self.teampreview == "agent":
                 return Decision(battle.id, side, Kind.TEAMPREVIEW, view, other, None, view.turn)
             if self.teampreview == "random":
-                index = self.rng.randrange(N_TEAMPREVIEW)
+                m = self.matchups.get(battle.id)
+                index = m.picks[side] if m is not None and m.picks else self.rng.randrange(N_TEAMPREVIEW)
             else:
                 index = self.teampreview(view)  # type: ignore[operator]
             return teampreview_choice(index)

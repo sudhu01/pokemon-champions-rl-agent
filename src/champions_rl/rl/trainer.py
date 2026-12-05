@@ -20,9 +20,26 @@ over `ent_anneal_updates` (constant when that is 0). HP shaping anneals from `sh
 to `shaping_end` rather than necessarily to 0; it is potential-based, so a constant
 floor doesn't change the optimal policy, it only keeps denser credit for the critic.
 
+Opponent-set belief: with `belief` on, the observation encoder and the action features
+use the usage-stats prior (`usage.load_belief`, Smogon file given by `belief_usage`).
+The checkpoint records which file, and `load_policy` rebuilds the same encoder.
+
 Team preview is uniformly random inside the env (the battle model trains on random
 selections). Teams come from the pool file with source weights; the teams of the
 evaluation suite are held out of training.
+
+Paired games (`paired`, `PairedMatchups`): every matchup is played twice, the two teams
+swapping seats, with the same battle seed and each team bringing the same four and leads
+in both games. The second game is started at a random later point (at least
+`pair_min_gap` battle starts after the first), never straight after. The controllers
+keep their seats, so against a fixed opponent the learner plays one team in one game and
+the other team in the other. Each game is credited with its own result: the critic sees
+both whole teams, so it already accounts for how strong each team is. With
+`paired_credit` a side's reward is instead (its result - what the same team got in the
+other game) / 2, and a trajectory waits for its partner game. cpu6 tried that first: on
+the balanced pool the same team won both games only 60% of the time, so about half of
+that credit's variance was the other game's luck, 60% of games scored 0, and the critic
+explained 2% of returns after 12 updates (cpu5: 40%).
 
 The update runs whenever finished trajectories hold `rollout_steps` learner steps.
 Battles still running carry over into the next rollout (see ppo.py).
@@ -33,7 +50,8 @@ instance can be killed at any time and resumed with `--resume`. Battles in fligh
 the moment of the kill are lost, which costs nothing but a few seconds of play.
 
 Every `eval_every` updates the greedy policy plays the fixed evaluation suite against
-each baseline in `eval_opponents`, on separate Node workers. Results go to
+each baseline in `eval_opponents` (the scripted benchmarks; by default none of them
+plays in training), on separate Node workers. Results go to
 `metrics.jsonl` with the suite fingerprint.
 """
 
@@ -55,16 +73,22 @@ import torch
 from champions_rl.baselines import make_baseline
 from champions_rl.config import FORMAT_ID, PROJECT_ROOT, TEAMS_DIR
 from champions_rl.env.encoder import ObsEncoder
-from champions_rl.env.selfplay import Action, Batch, Decision, SelfPlayEnv
+from champions_rl.env.actions import N_TEAMPREVIEW
+from champions_rl.env.selfplay import Action, Batch, Decision, Matchup, SelfPlayEnv
 from champions_rl.env.vocab import default_vocab
 from champions_rl.eval import EvalSuite, MatchResult, evaluate
 from champions_rl.rl.features import ActionFeaturizer
 from champions_rl.rl.network import BattleNet, NetConfig
 from champions_rl.rl.policy import TorchPolicy
-from champions_rl.rl.ppo import PPOConfig, Trajectory, collate, explained_variance, gae, ppo_update, rewards_of, values_of
+from champions_rl.rl.ppo import (PPOConfig, Trajectory, collate, explained_variance, gae, load_optimizer,
+                                 make_optimizer, ppo_update, rewards_of, set_learning_rates, values_of)
+from champions_rl.sim.bridge import random_seed
 from champions_rl.sim.worker import SimWorker
 from champions_rl.tactics import format_rates
 from champions_rl.teams import load_team_records
+from champions_rl.usage import BELIEF_FORMAT, BELIEF_MONTH, BELIEF_RATING, load_belief
+
+DEFAULT_LIBRARY = f"data/sets/library_{FORMAT_ID}.json"  # relative to the project root
 
 _logger = logging.getLogger("champions_rl.rl.trainer")
 
@@ -75,7 +99,11 @@ LEARNER = "learner"
 class TrainConfig:
     run_dir: str = str(PROJECT_ROOT / "runs" / "ppo" / "default")
     teams: str = str(TEAMS_DIR / f"pool_{FORMAT_ID}.jsonl")
-    source_weights: Dict[str, float] = field(default_factory=lambda: {"usage": 0.5, "mutant": 0.35, "random": 0.15})
+    # No fully random teams: a usage or sheet team beats one 97-98% of the time and the
+    # critic calls it at the first decision, so those battles teach nothing (cpu1-cpu5
+    # trained with "random": 0.15, about 28% of battles).
+    source_weights: Dict[str, float] = field(
+        default_factory=lambda: {"sheet": 0.47, "usage": 0.35, "mutant": 0.18})
     workers: int = 3
     battles_per_worker: int = 16
     rollout_steps: int = 8192  # learner decisions per update
@@ -89,16 +117,27 @@ class TrainConfig:
     baseline_probs: Dict[str, float] = field(default_factory=dict)  # e.g. {"heuristic": 0.15}
     league_size: int = 10
     snapshot_every: int = 5
-    eval_every: int = 10
+    paired: bool = True  # every matchup twice, seats swapped, the partner game started later
+    paired_credit: bool = False  # credit (own result - same team's result in the other game) / 2
+    pair_min_gap: int = 32  # a partner game starts at least this many battle starts after the first
+    pair_pool: int = 128  # waiting partner games beyond which one is always started next
+    eval_every: int = 20
     eval_matchups: int = 100  # 2 games each
     eval_seed: int = 0
-    eval_source: Optional[List[str]] = field(default_factory=lambda: ["usage"])
-    eval_opponents: List[str] = field(default_factory=lambda: ["random", "maxdamage", "heuristic"])
+    eval_source: Optional[List[str]] = field(default_factory=lambda: ["sheet"])
+    eval_opponents: List[str] = field(
+        default_factory=lambda: ["heuristic", "maxdamage", "cautious", "pivot", "speedcontrol"])
     eval_workers: int = 3
     checkpoint_every: int = 5
     threads: int = 2  # torch threads while collecting (Node workers need the cores)
     update_threads: int = 6  # torch threads during the update (workers are idle then)
     seed: int = 0
+    belief: bool = True  # opponent-set prior from usage stats in the observation and action features
+    # [month, format, rating] (+ set-library path: the coherent belief; without it the
+    # independent usage belief older checkpoints were trained with).
+    belief_usage: List[Any] = field(default_factory=lambda: [BELIEF_MONTH, BELIEF_FORMAT, BELIEF_RATING,
+                                                              DEFAULT_LIBRARY])
+    rare_move_share: float = 5e-5  # with net.shared_rare_moves: moves below this share of move slots share one embedding
     net: Dict[str, int] = field(default_factory=dict)  # NetConfig overrides
     ppo: Dict[str, float] = field(default_factory=dict)  # PPOConfig overrides
 
@@ -129,6 +168,50 @@ class TeamSampler:
 
     def size(self) -> int:
         return sum(len(g) for g in self.groups)
+
+
+class PairedMatchups:
+    """Battles as pairs of games with the seats swapped (see the module docstring).
+
+    Called once per new battle. It either starts a waiting partner game (one whose first
+    game started at least `min_gap` battle starts ago, picked at random; always when
+    `pool` are waiting) or, with probability 1/2 otherwise, a new matchup whose partner
+    joins the waiting pool."""
+
+    def __init__(self, sampler: TeamSampler, seed: int, min_gap: int = 32, pool: int = 128):
+        self.sampler = sampler
+        self.rng = random.Random(seed)
+        self.min_gap = min_gap
+        self.pool = pool
+        self.pending: List[Tuple[int, Matchup]] = []  # (eligible from this start, partner game)
+        self.started = 0
+        self.next_pair = 0
+
+    def size(self) -> int:
+        return self.sampler.size()
+
+    def __call__(self) -> Matchup:
+        self.started += 1
+        ready = [i for i, (t, _) in enumerate(self.pending) if t <= self.started]
+        if ready and (len(self.pending) >= self.pool or self.rng.random() < 0.5):
+            return self.pending.pop(self.rng.choice(ready))[1]
+        a, b = self.sampler()
+        seed = random_seed(self.rng)
+        pick_a, pick_b = self.rng.randrange(N_TEAMPREVIEW), self.rng.randrange(N_TEAMPREVIEW)
+        pair = self.next_pair
+        self.next_pair += 1
+        self.pending.append((self.started + self.min_gap,
+                             Matchup(b, a, seed, {"p1": pick_b, "p2": pick_a}, pair=pair, game=1)))
+        return Matchup(a, b, seed, {"p1": pick_a, "p2": pick_b}, pair=pair, game=0)
+
+
+def team_of(side: str, game: int) -> str:
+    """Which team of a pair ("A": game 0's p1 team, "B") plays `side` in `game`."""
+    return "A" if (side == "p1") == (game == 0) else "B"
+
+
+def paired_reward(own: float, same_team_other_game: float) -> float:
+    return 0.5 * (own - same_team_other_game)
 
 
 class League:
@@ -198,9 +281,11 @@ class Trainer:
 
         self.vocab = default_vocab()
         self.net = BattleNet(self.vocab, self.net_cfg)
-        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=self.ppo_cfg.lr, eps=1e-5)
-        self.encoder = ObsEncoder(self.vocab)
-        self.featurizer = ActionFeaturizer()
+        self.optimizer = make_optimizer(self.net, self.ppo_cfg)
+        self.belief_usage = list(cfg.belief_usage) if cfg.belief else None
+        belief = load_belief(*self.belief_usage) if self.belief_usage else None
+        self.encoder = ObsEncoder(self.vocab, belief=belief)
+        self.featurizer = ActionFeaturizer(belief=belief)
         self.learner = TorchPolicy(self.net, self.encoder, self.featurizer, greedy=False, seed=cfg.seed)
         self.league = League(cfg.league_size, self.encoder, self.featurizer, seed=cfg.seed + 1)
         self.baselines = {name: make_baseline(name, seed=cfg.seed + 5 + i)
@@ -216,6 +301,9 @@ class Trainer:
         self.suite = EvalSuite.build(eval_teams, n=cfg.eval_matchups, seed=cfg.eval_seed)
         held_out = {t for m in self.suite.matchups for t in m.teams}
         self.teams = TeamSampler(records, cfg.source_weights, held_out, seed=cfg.seed + 4)
+        self.matchups = (PairedMatchups(self.teams, cfg.seed + 6, cfg.pair_min_gap, cfg.pair_pool)
+                         if cfg.paired else None)
+        self.env: Optional[SelfPlayEnv] = None
 
         self.update = 0
         self.total_steps = 0
@@ -225,6 +313,13 @@ class Trainer:
         if resume and (self.ckpt_dir / "latest.pt").exists():
             self._load(self.ckpt_dir / "latest.pt")
         else:
+            if self.net_cfg.shared_rare_moves:
+                library = getattr(belief, "library", None)
+                if library is None:
+                    raise ValueError("net.shared_rare_moves needs the set-library belief (move frequencies)")
+                freq = library.move_frequency()
+                rare = [i for m, i in self.vocab.moves.items() if freq.get(m, 0.0) < cfg.rare_move_share]
+                self.net.set_rare_moves(rare)
             self.league.add(0, self.net)
 
         self.metrics_path = self.run_dir / "metrics.jsonl"
@@ -235,6 +330,10 @@ class Trainer:
         self.open: Dict[Tuple[str, str], Trajectory] = {}
         self.done: List[Trajectory] = []
         self.done_steps = 0
+        # Paired games: pair -> controllers by seat, results by game and team, trajectories waiting.
+        self.pair_ctl: Dict[int, Dict[str, Any]] = {}
+        self.pair_results: Dict[int, Dict[int, Dict[str, float]]] = {}
+        self.pair_waiting: Dict[int, List[Tuple[Trajectory, int, str]]] = {}
 
     # --- checkpoints ------------------------------------------------------------------
 
@@ -244,28 +343,31 @@ class Trainer:
             "league": self.league.state(), "update": self.update, "total_steps": self.total_steps,
             "total_battles": self.total_battles, "version": self.version, "wall": self.wall,
             "config": asdict(self.cfg), "net_config": self.net_cfg.to_dict(),
+            "obs": {"belief": self.belief_usage},
             "vocab_fingerprint": self.vocab.fingerprint, "format": FORMAT_ID,
             "suite_fingerprint": self.suite.fingerprint(),
             "rng": {"py": self.rng.getstate(), "np": self.np_rng.bit_generator.state,
                     "torch": torch.get_rng_state(), "league": self.league.rng.getstate(),
-                    "teams": self.teams.rng.getstate(), "policy": self.learner.generator.get_state()},
+                    "teams": self.teams.rng.getstate(), "policy": self.learner.generator.get_state(),
+                    **({"pairs": self.matchups.rng.getstate()} if self.matchups else {})},
         }
         tmp = self.ckpt_dir / "latest.pt.tmp"
         torch.save(state, tmp)
         os.replace(tmp, self.ckpt_dir / "latest.pt")
         keep = self.ckpt_dir / f"update_{self.update:05d}.pt"
         torch.save({"net": state["net"], "net_config": state["net_config"], "update": self.update,
-                    "vocab_fingerprint": self.vocab.fingerprint, "format": FORMAT_ID}, keep)
+                    "obs": state["obs"], "vocab_fingerprint": self.vocab.fingerprint, "format": FORMAT_ID}, keep)
         return keep
 
     def _load(self, path: Path) -> None:
         state = torch.load(path, weights_only=False)
         if state["vocab_fingerprint"] != self.vocab.fingerprint:
             raise RuntimeError(f"checkpoint vocab {state['vocab_fingerprint']} != dex {self.vocab.fingerprint}")
+        if state.get("obs", {}).get("belief") != self.belief_usage:
+            raise RuntimeError(f"checkpoint belief {state.get('obs', {}).get('belief')} != config {self.belief_usage}")
         self.net.load_state_dict(state["net"])
-        self.optimizer.load_state_dict(state["optimizer"])
-        for group in self.optimizer.param_groups:  # a resumed run may change the learning rate
-            group["lr"] = self.ppo_cfg.lr
+        load_optimizer(self.optimizer, state["optimizer"], self.net, self.ppo_cfg)
+        set_learning_rates(self.optimizer, self.ppo_cfg)  # a resumed run may change them
         self.league.load(state["league"], self.net)
         self.update, self.total_steps = state["update"], state["total_steps"]
         self.total_battles, self.version, self.wall = state["total_battles"], state["version"], state["wall"]
@@ -275,6 +377,8 @@ class Trainer:
         torch.set_rng_state(rng["torch"])
         self.league.rng.setstate(rng["league"])
         self.teams.rng.setstate(rng["teams"])
+        if self.matchups and "pairs" in rng:
+            self.matchups.rng.setstate(rng["pairs"])
         self.learner.generator.set_state(rng["policy"])
         _logger.info("resumed from %s at update %d", path, self.update)
 
@@ -283,6 +387,10 @@ class Trainer:
     def _controllers(self, battle_id: str) -> Dict[str, Any]:
         ctl = self.controllers.get(battle_id)
         if ctl is None:
+            m = self.env.matchups.get(battle_id) if self.env is not None else None
+            if m is not None and m.pair is not None and m.pair in self.pair_ctl:
+                ctl = self.controllers[battle_id] = dict(self.pair_ctl[m.pair])  # same seats as its partner
+                return ctl
             u = self.rng.random()
             opponent: Any = None
             kind = "mirror"
@@ -302,6 +410,8 @@ class Trainer:
                 other = "p2" if learner_side == "p1" else "p1"
                 ctl = {learner_side: LEARNER, other: opponent, "kind": kind}
             self.controllers[battle_id] = ctl
+            if m is not None and m.pair is not None:
+                self.pair_ctl[m.pair] = dict(ctl)
         return ctl
 
     def _step(self, batch: Batch, stats: Dict[str, float]) -> List[Action]:
@@ -319,11 +429,9 @@ class Trainer:
                     actions[i] = out.actions[j]
                     traj = self.open.get((d.battle_id, d.side))
                     if traj is None:
-                        traj = self.open[(d.battle_id, d.side)] = Trajectory(version=self.version)
-                    step = {k: v[j] for k, v in out.obs.items()}
-                    step.update(mask1=out.mask1[j], mask2=out.mask2[j], a1=out.a1[j], a2=out.a2[j],
-                                logp=out.logp[j])
-                    traj.steps.append(step)
+                        traj = self.open[(d.battle_id, d.side)] = Trajectory(version=self.version,
+                                                                             battle_id=d.battle_id)
+                    traj.steps.append(out.step(j))
             else:
                 t0 = time.perf_counter()
                 policy = self.baselines[who] if isinstance(who, str) else self.league.policy(who)
@@ -335,22 +443,48 @@ class Trainer:
     def _finish(self, batch: Batch, stats: Dict[str, float]) -> None:
         for f in batch.finished:
             ctl = self.controllers.pop(f.battle_id, None)
+            self.learner.forget(f.battle_id)
+            if ctl is not None:
+                for side in ("p1", "p2"):
+                    who = ctl[side]
+                    if who != LEARNER and not isinstance(who, str) and who in self.league.policies:
+                        self.league.policies[who].forget(f.battle_id)
             self.total_battles += 1
             stats["battles"] += 1
             stats["turns"] += f.turns
             if ctl is None:
                 continue
+            m = f.matchup if f.matchup is not None and f.matchup.pair is not None else None
             for side in ("p1", "p2"):
                 traj = self.open.pop((f.battle_id, side), None)
                 if ctl[side] != LEARNER or traj is None or not traj.steps:
                     continue
                 traj.reward = f.reward(side)
-                self.done.append(traj)
-                self.done_steps += len(traj)
                 kind = ctl["kind"]
                 if kind != "mirror":
                     stats[f"{kind}_games"] = stats.get(f"{kind}_games", 0.0) + 1
                     stats[f"{kind}_score"] = stats.get(f"{kind}_score", 0.0) + 0.5 * (traj.reward + 1)
+                if m is None or not self.cfg.paired_credit:
+                    self.done.append(traj)
+                    self.done_steps += len(traj)
+                else:
+                    self.pair_waiting.setdefault(m.pair, []).append((traj, m.game, team_of(side, m.game)))
+            if m is not None:
+                self._pair_finished(m, f)
+
+    def _pair_finished(self, m: Matchup, f: Any) -> None:
+        """Record a paired game's result; once both games are in, credit the waiting
+        trajectories relative to the other game and release them for training."""
+        results = self.pair_results.setdefault(m.pair, {})
+        results[m.game] = {team_of(side, m.game): f.reward(side) for side in ("p1", "p2")}
+        if len(results) < 2:
+            return
+        for traj, game, team in self.pair_waiting.pop(m.pair, []):
+            traj.reward = paired_reward(results[game][team], results[1 - game][team])
+            self.done.append(traj)
+            self.done_steps += len(traj)
+        del self.pair_results[m.pair]
+        self.pair_ctl.pop(m.pair, None)
 
     # --- main loop --------------------------------------------------------------------
 
@@ -372,8 +506,9 @@ class Trainer:
         cfg = self.cfg
         workers = [SimWorker() for _ in range(cfg.workers)]
         eval_workers: List[SimWorker] = []
-        env = SelfPlayEnv(workers, self.teams, battles_per_worker=cfg.battles_per_worker,
+        env = SelfPlayEnv(workers, self.matchups or self.teams, battles_per_worker=cfg.battles_per_worker,
                           seed=self.rng.randrange(2 ** 31), id_prefix=f"u{self.update}-")
+        self.env = env
         print(f"run {self.run_dir} | {sum(p.numel() for p in self.net.parameters()):,} params | "
               f"{self.teams.size()} training teams | eval suite {self.suite.name} ({self.suite.fingerprint()}), "
               f"{len(self.suite)} matchups, held out", flush=True)
@@ -430,8 +565,8 @@ class Trainer:
         self.wall += collect_s + update_s
         if cfg.snapshot_every and self.update % cfg.snapshot_every == 0:
             self.league.add(self.update, self.net)
-        self.league.prune({who for ctl in self.controllers.values() for side, who in ctl.items()
-                           if side in ("p1", "p2") and who != LEARNER})
+        self.league.prune({who for ctl in [*self.controllers.values(), *self.pair_ctl.values()]
+                           for side, who in ctl.items() if side in ("p1", "p2") and who != LEARNER})
         wins = float(np.mean(data["final_reward"][data["episode_end"]] > 0))
         row = {
             "update": self.update, "steps": self.total_steps, "battles": self.total_battles,
@@ -445,9 +580,11 @@ class Trainer:
             **{f"{k}_score": stats[f"{k}_score"] / stats[f"{k}_games"]
                for k in self.cfg.baseline_probs if stats.get(f"{k}_games")},
             "explained_var": explained_variance(values, returns), "value_mean": float(values.mean()),
+            "pairs_waiting": len(self.pair_waiting),
             "feature_failures": self.featurizer.failures, "env_invalid": env.stats["invalid"],
             "env_auto": env.stats["auto"], "wall": self.wall, "lr": self.ppo_cfg.lr,
-            "ent_coef": self.ppo_cfg.ent_coef, **out,
+            "ent_coef": self.ppo_cfg.ent_coef,
+            **({"critic_lr": self.ppo_cfg.critic_lr or self.ppo_cfg.lr} if self.ppo_cfg.split_critic else {}), **out,
         }
         self._log(row)
         league = row["league_score"]
@@ -491,4 +628,7 @@ def load_policy(path: Path, greedy: bool = True, seed: int = 0) -> TorchPolicy:
     net = BattleNet(vocab, NetConfig(**state["net_config"]))
     net.load_state_dict(state["net"])
     net.eval()
-    return TorchPolicy(net, ObsEncoder(vocab), greedy=greedy, seed=seed)
+    usage = state.get("obs", {}).get("belief")
+    belief = load_belief(*usage) if usage else None
+    return TorchPolicy(net, ObsEncoder(vocab, belief=belief), ActionFeaturizer(belief=belief),
+                       greedy=greedy, seed=seed)

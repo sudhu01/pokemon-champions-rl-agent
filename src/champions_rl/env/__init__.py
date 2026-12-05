@@ -14,7 +14,7 @@ from champions_rl.env.actions import (
     to_choice,
 )
 from champions_rl.env.encoder import ObsEncoder, stack
-from champions_rl.env.selfplay import Batch, Decision, Finished, SelfPlayEnv, run_policies
+from champions_rl.env.selfplay import Batch, Decision, Finished, Matchup, SelfPlayEnv, run_policies
 from champions_rl.env.vocab import Vocab, build_static_tables, default_vocab
 
 __all__ = [
@@ -27,6 +27,7 @@ __all__ = [
     "Decision",
     "Finished",
     "Kind",
+    "Matchup",
     "ObsEncoder",
     "SelfPlayEnv",
     "Vocab",

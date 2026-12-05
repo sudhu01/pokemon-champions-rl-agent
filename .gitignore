@@ -8,12 +8,15 @@ __pycache__/
 # Node (Showdown itself lives outside the repo; this guards against accidental installs)
 node_modules/
 
-# Generated data (rebuild with scripts/setup_showdown.ps1 and showdown_tools/random_team.js)
+# Generated data (rebuild with scripts/setup_showdown.ps1, showdown_tools/random_team.js,
+# scripts/scrape_team_sheets.py, build_set_library.py and build_team_pool.py)
 data/dex/
 data/teams/
 data/replays/
 data/usage/
 data/pastes/
+data/sheets/
+data/sets/
 
 # Training outputs
 runs/

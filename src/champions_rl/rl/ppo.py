@@ -11,21 +11,31 @@ Values are recomputed with the current critic when a rollout is used, so GAE nev
 mixes value estimates from different networks. Steps from a battle that was still
 running at the previous update keep the log-probabilities of the policy that took them,
 so PPO's ratio stays relative to the policy that acted.
+
+Minibatches are made of whole trajectories (shuffled, about `minibatch` steps each), so
+a policy with memory can replay each battle from its first decision. The critic-only
+passes have no memory and use plain shuffled steps.
+
+Optimizer (`make_optimizer`). By default one Adam group over the whole network and one
+gradient-norm clip over all of it, so a large actor gradient also shrinks the critic's
+step. Setting `critic_lr` or `critic_max_grad_norm` splits it: the critic gets its own
+group (learning rate `critic_lr`, else `lr`) and its own clip (`critic_max_grad_norm`,
+else `max_grad_norm`), and the actor is clipped on its own.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Sequence
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
 
 from champions_rl.rl.features import hp_potential
-from champions_rl.rl.network import CRITIC_KEYS, BattleNet
+from champions_rl.rl.network import CRITIC_KEYS, MEMORY_KEYS, BattleNet
 from champions_rl.rl.policy import to_tensors
 
-STEP_KEYS = CRITIC_KEYS + ("mask1", "mask2", "a1", "a2", "logp")
+STEP_KEYS = CRITIC_KEYS + MEMORY_KEYS + ("mask1", "mask2", "a1", "a2", "logp")
 
 
 @dataclass
@@ -41,6 +51,12 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     target_kl: float = 0.05  # stop the epoch loop early past this (0 disables)
     value_epochs: int = 0  # extra critic-only epochs after the PPO epochs (not cut by target_kl)
+    critic_lr: float = 0.0  # > 0: the critic's own learning rate (splits the optimizer, see above)
+    critic_max_grad_norm: float = 0.0  # > 0: the critic's own gradient clip (splits the optimizer)
+
+    @property
+    def split_critic(self) -> bool:
+        return self.critic_lr > 0 or self.critic_max_grad_norm > 0
 
     def to_dict(self) -> Dict[str, float]:
         return asdict(self)
@@ -51,9 +67,54 @@ class Trajectory:
     steps: List[Dict[str, np.ndarray]] = field(default_factory=list)
     version: int = 0  # policy version of the first step
     reward: float = 0.0  # final outcome, set when the battle ends
+    battle_id: str = ""
 
     def __len__(self) -> int:
         return len(self.steps)
+
+
+def _param_groups(net: BattleNet, split: bool) -> List[List[torch.nn.Parameter]]:
+    """[all parameters], or [actor parameters, critic parameters]."""
+    if not split:
+        return [list(net.parameters())]
+    critic = net.critic_parameters()
+    ids = {id(p) for p in critic}
+    return [[p for p in net.parameters() if id(p) not in ids], critic]
+
+
+def make_optimizer(net: BattleNet, cfg: PPOConfig, split: Any = None) -> torch.optim.Adam:
+    """Adam with one group, or with an actor and a critic group (`cfg.split_critic`).
+    `split` overrides the config's layout (used to read a checkpoint saved with the other)."""
+    split = cfg.split_critic if split is None else split
+    groups = _param_groups(net, split)
+    if not split:
+        return torch.optim.Adam(groups[0], lr=cfg.lr, eps=1e-5)
+    return torch.optim.Adam([{"params": groups[0], "lr": cfg.lr, "name": "actor"},
+                             {"params": groups[1], "lr": cfg.critic_lr or cfg.lr, "name": "critic"}], eps=1e-5)
+
+
+def set_learning_rates(optimizer: torch.optim.Optimizer, cfg: PPOConfig) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = (cfg.critic_lr or cfg.lr) if group.get("name") == "critic" else cfg.lr
+
+
+def load_optimizer(optimizer: torch.optim.Optimizer, state: Dict[str, Any], net: BattleNet, cfg: PPOConfig) -> None:
+    """Load a saved optimizer state, also across a change of layout (critic split on or
+    off): Adam's moments are moved over parameter by parameter."""
+    if len(state["param_groups"]) == len(optimizer.param_groups):
+        optimizer.load_state_dict(state)
+        return
+    saved = make_optimizer(net, cfg, split=len(state["param_groups"]) == 2)
+    saved.load_state_dict(state)
+    for p, s in saved.state.items():
+        optimizer.state[p] = s
+
+
+def clip_gradients(net: BattleNet, cfg: PPOConfig) -> None:
+    groups = _param_groups(net, cfg.split_critic)
+    norms = [cfg.max_grad_norm] if len(groups) == 1 else [cfg.max_grad_norm, cfg.critic_max_grad_norm or cfg.max_grad_norm]
+    for params, norm in zip(groups, norms):
+        torch.nn.utils.clip_grad_norm_(params, norm)
 
 
 def collate(trajectories: Sequence[Trajectory]) -> Dict[str, np.ndarray]:
@@ -61,6 +122,7 @@ def collate(trajectories: Sequence[Trajectory]) -> Dict[str, np.ndarray]:
     steps = [s for t in trajectories for s in t.steps]
     out = {k: np.stack([s[k] for s in steps]) for k in STEP_KEYS}
     lengths = np.array([len(t) for t in trajectories])
+    out["lengths"] = lengths
     out["episode_end"] = np.zeros(len(steps), dtype=bool)
     out["episode_end"][np.cumsum(lengths) - 1] = True
     out["final_reward"] = np.repeat(np.array([t.reward for t in trajectories], dtype=np.float32), lengths)
@@ -104,11 +166,31 @@ def gae(rewards: np.ndarray, values: np.ndarray, episode_end: np.ndarray, gamma:
     return adv
 
 
+def trajectory_batches(lengths: np.ndarray, size: int, rng: np.random.Generator) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Shuffled minibatches of whole trajectories: (step indices, trajectory lengths), each
+    about `size` steps (a batch closes once it reaches `size`)."""
+    starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
+    batches, idx, lens, total = [], [], [], 0
+    for t in rng.permutation(len(lengths)):
+        idx.append(np.arange(starts[t], starts[t] + lengths[t]))
+        lens.append(lengths[t])
+        total += lengths[t]
+        if total >= size:
+            batches.append((np.concatenate(idx), np.array(lens)))
+            idx, lens, total = [], [], 0
+    if idx:
+        batches.append((np.concatenate(idx), np.array(lens)))
+    return batches
+
+
 def ppo_update(net: BattleNet, optimizer: torch.optim.Optimizer, data: Dict[str, np.ndarray],
                advantages: np.ndarray, returns: np.ndarray, cfg: PPOConfig,
                rng: np.random.Generator) -> Dict[str, float]:
-    """Clipped PPO over `data` for cfg.epochs epochs of shuffled minibatches."""
+    """Clipped PPO over `data` for cfg.epochs epochs of shuffled trajectory minibatches."""
     n = len(advantages)
+    lengths = data.get("lengths")
+    if lengths is None:  # one trajectory per step: only valid for a memoryless network
+        lengths = np.ones(n, dtype=np.int64)
     tensors = {k: torch.from_numpy(np.ascontiguousarray(data[k])) for k in STEP_KEYS}
     tensors["a1"] = tensors["a1"].long()
     tensors["a2"] = tensors["a2"].long()
@@ -117,16 +199,16 @@ def ppo_update(net: BattleNet, optimizer: torch.optim.Optimizer, data: Dict[str,
     stats: Dict[str, List[float]] = {k: [] for k in ("policy_loss", "value_loss", "entropy", "approx_kl", "clipfrac")}
     epochs_done = 0
     for _ in range(cfg.epochs):
-        order = rng.permutation(n)
         kls = []
-        for start in range(0, n, cfg.minibatch):
-            idx = torch.from_numpy(order[start:start + cfg.minibatch])
-            if len(idx) < max(cfg.minibatch // 4, 2):
+        for idx_np, lens in trajectory_batches(lengths, cfg.minibatch, rng):
+            if len(idx_np) < max(cfg.minibatch // 4, 2):
                 continue  # a tiny tail batch only adds noise
+            idx = torch.from_numpy(idx_np)
             mb = {k: v[idx] for k, v in tensors.items()}
             adv = adv_all[idx]
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-            logp, entropy = net.evaluate_actions(mb, mb["a1"], mb["a2"], mb["mask1"], mb["mask2"])
+            logp, entropy = net.evaluate_actions(mb, mb["a1"], mb["a2"], mb["mask1"], mb["mask2"],
+                                                 torch.from_numpy(lens))
             value = net.value(mb)
             log_ratio = logp - mb["logp"]
             ratio = log_ratio.exp()
@@ -135,7 +217,7 @@ def ppo_update(net: BattleNet, optimizer: torch.optim.Optimizer, data: Dict[str,
             loss = policy_loss + cfg.vf_coef * value_loss - cfg.ent_coef * entropy.mean()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.max_grad_norm)
+            clip_gradients(net, cfg)
             optimizer.step()
             with torch.no_grad():
                 approx_kl = ((ratio - 1) - log_ratio).mean().item()
@@ -163,7 +245,7 @@ def ppo_update(net: BattleNet, optimizer: torch.optim.Optimizer, data: Dict[str,
             value_loss = 0.5 * (net.value(mb) - ret_all[idx]).pow(2).mean()
             optimizer.zero_grad(set_to_none=True)
             (cfg.vf_coef * value_loss).backward()
-            torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.max_grad_norm)
+            clip_gradients(net, cfg)
             optimizer.step()
             value_extra.append(value_loss.item())
     out = {k: float(np.mean(v)) if v else float("nan") for k, v in stats.items()}

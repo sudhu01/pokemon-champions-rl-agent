@@ -16,8 +16,22 @@ touched.
   dangerous foe; Protect when a slot is threatened (never twice in a row); Tailwind or
   Trick Room when the speed matchup calls for it; switching out when the bench
   Pokémon takes much less damage.
+- Three heuristic variants with a different style, used as evaluation benchmarks:
+  `CautiousPolicy` fears incoming damage twice as much and likes Protect (Protects
+  whenever a slot is threatened); `PivotPolicy` switches freely, valuing the incoming
+  Pokémon's matchup on move turns too (and U-turn-style moves); `SpeedControlPolicy`
+  puts Tailwind / Trick Room and Speed-lowering moves (Icy Wind, Electroweb...) first.
 
-All three are deterministic given their seed (see `Baseline.rng`).
+All are deterministic given their seed (see `Baseline.rng`).
+
+`situation(decision, belief)` with a belief estimates foes from usage data instead:
+expected stats, a likely item when one is clear, and threat as the expected best damage
+over the moves they probably have. With the coherent `setlib.LibraryBelief` the
+posterior uses every revealed fact (env/belief_view.py) and the threat is averaged over
+whole likely movesets; with the independent `usage.SetBelief` moves count as
+independent. The baselines
+call it without a belief (so their strength stays fixed); the battle model's action
+features pass one.
 """
 
 from __future__ import annotations
@@ -55,6 +69,7 @@ from champions_rl.env.actions import (
     joint_mask2,
     sample_uniform,
 )
+from champions_rl.env.belief_view import foe_posterior, preview_context
 from champions_rl.env.selfplay import Action, Decision
 from champions_rl.sim.bridge import TrackedBattle, to_id
 
@@ -69,7 +84,14 @@ SPEED_PAIR_VALUE = 0.15  # Tailwind / Trick Room: per (our active, foe active) s
 SWITCH_COST = 0.1
 TOP_K = 10  # candidates per slot kept for the joint search
 THREAT_WEIGHT = 0.5  # damage on the foe that threatens us more is worth more (0: all foes equal)
+BELIEF_ITEM_MIN = 0.5  # with a belief, assume a foe's unrevealed item when this likely
+BELIEF_ABILITY_MIN = 0.15  # ... and consider abilities at least this likely
+BELIEF_MOVE_MIN = 0.05  # ... and moves at least this likely in its threat
+BELIEF_SETS_MAX, BELIEF_SETS_MASS = 12, 0.9  # coherent belief: threat over the likeliest movesets
 
+SPEED_DROP_MOVES = {"icywind", "electroweb", "bulldoze", "rocktomb", "scaryface", "thunderwave", "glare",
+                    "lowsweep", "mudshot", "cottonspore", "stringshot", "nuzzle"}
+PIVOT_MOVES = {"uturn", "voltswitch", "flipturn", "partingshot", "teleport", "chillyreception", "shedtail"}
 PROTECT_MOVES = {"protect", "detect", "spikyshield", "kingsshield", "banefulbunker", "silktrap",
                  "burningbulwark", "obstruct", "maxguard"}
 FIRST_TURN_MOVES = {"fakeout", "firstimpression"}
@@ -95,6 +117,7 @@ class SlotEval:
     switch_to: Optional[int] = None  # request position of the incoming Pokémon
     mega: bool = False
     speed_move: str = ""  # "tailwind" / "trickroom"
+    move: str = ""  # move id (empty for switches and passes)
 
 
 @dataclass
@@ -108,6 +131,7 @@ class Situation:
     own_mega: List[Optional[Combatant]]
     foes: List[Optional[Combatant]]  # foe slot a / b, None if empty
     foe_mons: List[Optional[Pokemon]]
+    foe_post: List[Any] = field(default_factory=lambda: [None, None])  # usage.SetPosterior per foe
     threat: List[List[float]] = field(default_factory=list)  # [foe k][own position p]
     aim: List[List[float]] = field(default_factory=list)  # [foe k][active slot s]: P(foe k attacks s)
     foe_weight: List[float] = field(default_factory=list)  # value of 1 HP fraction of damage on foe k
@@ -167,7 +191,9 @@ def own_combatant(req_mon: Dict[str, Any], mon: Optional[Pokemon], forme: Option
     )
 
 
-def foe_combatant(mon: Pokemon, forme: Optional[str]) -> Combatant:
+def foe_combatant(mon: Pokemon, forme: Optional[str], post: Any = None,
+                  belief_stats: Optional[Dict[str, float]] = None) -> Combatant:
+    """`post` / `belief_stats`: the usage belief's posterior and expected stats, if any."""
     species = forme or mon.species
     entry = species_entry(species)
     if not entry:
@@ -177,10 +203,18 @@ def foe_combatant(mon: Pokemon, forme: Optional[str]) -> Combatant:
         abilities: Tuple[str, ...] = (to_id(mon.ability),)
     else:
         abilities = species_abilities(species)
+        if post is not None and not is_mega:
+            likely = tuple(a for a, p in post.abilities.items() if p >= BELIEF_ABILITY_MIN)
+            abilities = likely or abilities
     item = mon.item if mon.item and mon.item != "unknown_item" else ""
+    if post is not None and mon.item == "unknown_item" and post.items:
+        guess, p = max(post.items.items(), key=lambda ip: ip[1])
+        if p >= BELIEF_ITEM_MIN:
+            item = guess
     types = species_types(species) or tuple(t.name for t in mon.types if t is not None)
     return Combatant(
-        species=species, types=types, stats=estimated_stats(species), hp_frac=mon.current_hp_fraction,
+        species=species, types=types, stats=belief_stats or estimated_stats(species),
+        hp_frac=mon.current_hp_fraction,
         boosts=dict(mon.boosts), abilities=abilities, item=item, status=mon.status,
         weight=species_entry(species).get("weightkg", 50.0), grounded=is_grounded(types, abilities, item),
     )
@@ -194,7 +228,7 @@ def _field_state(view: TrackedBattle, side: str, foe_side: str) -> FieldState:
                       sides={side: dict(view.side_conditions), foe_side: dict(view.opponent_side_conditions)})
 
 
-def situation(decision: Decision) -> Situation:
+def situation(decision: Decision, belief: Any = None) -> Situation:
     view = decision.view
     request = decision.request
     side = decision.side
@@ -213,20 +247,30 @@ def situation(decision: Decision) -> Situation:
         own_mega.append(own_combatant(req_mon, mon, forme, mega=True) if can_mega else None)
     foes: List[Optional[Combatant]] = []
     foe_mons: List[Optional[Pokemon]] = []
+    foe_post: List[Any] = []
     if view.opponent_role:
         idents = {id(m): ident for ident, m in view._opponent_team.items()}
         for mon in view.opponent_active_pokemon[:2]:
             if mon is None or mon.fainted:
                 foes.append(None)
                 foe_mons.append(None)
+                foe_post.append(None)
                 continue
-            ident = idents.get(id(mon), "")
-            foes.append(foe_combatant(mon, view.formes.get(ident)))
+            forme = view.formes.get(idents.get(id(mon), ""))
+            post, stats = None, None
+            if belief is not None:
+                species = forme or mon.species
+                ident = idents.get(id(mon), "")
+                post = foe_posterior(belief, view, ident, mon, forme, preview_context(belief, view, ident))
+                stats = post.stats if post is not None and post.stats is not None else                     belief.expected_stats(species, species_entry(species).get("baseStats") or {})
+            foes.append(foe_combatant(mon, forme, post, stats))
             foe_mons.append(mon)
+            foe_post.append(post)
     while len(foes) < 2:
         foes.append(None)
         foe_mons.append(None)
-    sit = Situation(decision, side, foe_side, state, own, own_mons, own_mega, foes, foe_mons)
+        foe_post.append(None)
+    sit = Situation(decision, side, foe_side, state, own, own_mons, own_mega, foes, foe_mons, foe_post)
     sit.threat = [[_threat(sit, k, c) for c in own] for k in range(2)]
     sit.aim = [_aim(sit, k) for k in range(2)]
     sit.foe_weight = [_foe_weight(sit, k) for k in range(2)]
@@ -260,12 +304,57 @@ def _threat(sit: Situation, k: int, target: Optional[Combatant]) -> float:
     foe, mon = sit.foes[k], sit.foe_mons[k]
     if foe is None or target is None:
         return 0.0
+    post = sit.foe_post[k]
+    if post is not None and getattr(post, "sets", None):
+        # Coherent belief: expected best attack over its likeliest whole movesets (each
+        # with the moves already revealed), so moves that go together count together.
+        moves, sets = _threat_sets(post)
+        dmg = [expected_damage(m, foe, target, sit.state, sit.side, spread=move_targets(m) in _SPREAD)
+               if damaging(m) else 0.0 for m in moves]
+        known = max((expected_damage(m, foe, target, sit.state, sit.side, spread=move_targets(m) in _SPREAD)
+                     for m in (mon.moves if mon is not None else ()) if damaging(m) and m not in moves),
+                    default=0.0)
+        if mon is not None:
+            known = max([known] + [dmg[i] for i, m in enumerate(moves) if m in mon.moves])
+        return sum(p * max(known, max((dmg[i] for i in idx), default=0.0)) for idx, p in sets)
+    if post is not None:
+        # Expected best over the moves it may have, taken as independent: sorted by damage,
+        # move i is the best one when it is present and no stronger one is.
+        cands = []
+        for move_id, p in post.moves.items():
+            if p >= BELIEF_MOVE_MIN and damaging(move_id):
+                spread = move_targets(move_id) in _SPREAD
+                cands.append((expected_damage(move_id, foe, target, sit.state, sit.side, spread=spread), p))
+        cands.sort(reverse=True)
+        expected, none = 0.0, 1.0
+        for dmg, p in cands:
+            expected += none * p * dmg
+            none *= 1.0 - p
+        return expected
     best = phantom_stab(foe, target, sit.state)
     for move_id in mon.moves if mon is not None else ():
         if damaging(move_id):
             spread = move_targets(move_id) in _SPREAD
             best = max(best, expected_damage(move_id, foe, target, sit.state, sit.side, spread=spread))
     return best
+
+
+def _threat_sets(post: Any) -> Tuple[List[str], List[Tuple[Tuple[int, ...], float]]]:
+    """The posterior's likeliest movesets (up to BELIEF_SETS_MASS of the probability,
+    renormalised) as indices into their distinct moves; cached on the posterior."""
+    prep = getattr(post, "_threat_prep", None)
+    if prep is None:
+        moves: List[str] = []
+        index: Dict[str, int] = {}
+        sets, mass = [], 0.0
+        for ms, p in post.sets[:BELIEF_SETS_MAX]:
+            sets.append((tuple(index.setdefault(m, len(index)) for m in ms), p))
+            mass += p
+            if mass >= BELIEF_SETS_MASS:
+                break
+        moves = list(index)
+        prep = post._threat_prep = (moves, [(idx, p / mass) for idx, p in sets])
+    return prep
 
 
 def speed(c: Combatant, side_conditions: Dict[SideCondition, int]) -> float:
@@ -308,6 +397,7 @@ def evaluate_slot(sit: Situation, slot: int, action: int, mask: ActionMask) -> S
         return ev
     req_move = req_moves[index]
     move_id = req_move.get("id") or to_id(req_move.get("move", ""))
+    ev.move = move_id
     move = moves().get(move_id) or {}
     priority = int(move.get("priority", 0))
     mon = sit.own_mons[slot]
@@ -458,6 +548,14 @@ class MaxDamagePolicy(Baseline):
 
 class HeuristicPolicy(Baseline):
     name = "heuristic"
+    # Style knobs (the defaults are the heuristic itself; see the variants below).
+    incoming_weight = 1.0  # how much damage the foes would deal us counts
+    protect_bonus = 0.0  # extra value for a working Protect, per HP of threat it blocks
+    switch_cost = SWITCH_COST
+    pivot_weight = 0.0  # on move turns, value of the incoming Pokémon's matchup
+    pivot_move_bonus = 0.0  # U-turn, Parting Shot, ...
+    speed_weight = 1.0  # multiplier on Tailwind / Trick Room value
+    speed_drop_bonus = 0.0  # Icy Wind, Electroweb, Thunder Wave, ...
 
     def act(self, decision: Decision) -> Action:
         mask = decision.mask
@@ -514,22 +612,31 @@ class HeuristicPolicy(Baseline):
             e = evs[s]
             position = e.switch_to if e.switch_to is not None else s
             if e.switch_to is not None:
-                value -= SWITCH_COST if sit.decision.kind == Kind.MOVE else 0.0
-                if sit.decision.kind == Kind.SWITCH:
+                if sit.decision.kind == Kind.MOVE:
+                    value -= self.switch_cost
+                    value += self.pivot_weight * _switch_value(sit, position)
+                else:
                     value += 0.5 * _switch_value(sit, position)
+            if e.move in PIVOT_MOVES:
+                value += self.pivot_move_bonus
+            if e.move in SPEED_DROP_MOVES:
+                value += self.speed_drop_bonus
             target = sit.own[position] if position < len(sit.own) else None
-            if target is None or e.protect:
+            if target is None:
                 continue
             # Foes aim at the slot; whoever is in it when they move takes the hit.
             attackers = [k for k in sit.alive_foes() if not removed[k]]
             incoming = sum(sit.aim[k][s] * sit.threat[k][position] for k in attackers)
-            value -= min(incoming, target.hp_frac)
+            if e.protect:
+                value += self.protect_bonus * min(incoming, target.hp_frac)
+                continue
+            value -= self.incoming_weight * min(incoming, target.hp_frac)
             p_ko = max((sit.aim[k][s] for k in attackers if sit.threat[k][position] >= target.hp_frac), default=0.0)
-            value -= KO_BONUS * p_ko
+            value -= self.incoming_weight * KO_BONUS * p_ko
         # Speed control.
         for e in evs:
             if e.speed_move:
-                value += self._speed_move_value(sit, e.speed_move)
+                value += self.speed_weight * self._speed_move_value(sit, e.speed_move)
         if evs[0].speed_move and evs[0].speed_move == evs[1].speed_move:
             value -= 1.0  # the second one is wasted (or undoes Trick Room)
         return value
@@ -556,7 +663,36 @@ class HeuristicPolicy(Baseline):
         return SPEED_PAIR_VALUE * flipped
 
 
-BASELINES = {cls.name: cls for cls in (RandomPolicy, MaxDamagePolicy, HeuristicPolicy)}
+class CautiousPolicy(HeuristicPolicy):
+    """Plays safe: incoming damage counts double and a Protect that blocks a threat is
+    worth more, so it Protects whenever a slot is threatened (never twice in a row)."""
+
+    name = "cautious"
+    incoming_weight = 2.0
+    protect_bonus = 0.5
+
+
+class PivotPolicy(HeuristicPolicy):
+    """Switches freely: no switch cost, and on move turns the incoming Pokémon's matchup
+    counts as it does on forced switches; likes U-turn, Parting Shot and the like."""
+
+    name = "pivot"
+    switch_cost = 0.0
+    pivot_weight = 0.6
+    pivot_move_bonus = 0.25
+
+
+class SpeedControlPolicy(HeuristicPolicy):
+    """Fights over Speed: Tailwind / Trick Room are worth six times as much and moves
+    that lower the foes' Speed get a bonus."""
+
+    name = "speedcontrol"
+    speed_weight = 6.0
+    speed_drop_bonus = 0.6
+
+
+BASELINES = {cls.name: cls for cls in (RandomPolicy, MaxDamagePolicy, HeuristicPolicy, CautiousPolicy,
+                                       PivotPolicy, SpeedControlPolicy)}
 
 
 def make_baseline(name: str, seed: int = 0) -> Baseline:

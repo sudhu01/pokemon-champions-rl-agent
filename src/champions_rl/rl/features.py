@@ -9,7 +9,9 @@ type chart from the win/loss signal alone, which would take far more battles tha
 CPU run has.
 
 Everything comes from `baselines.policies.situation` / `evaluate_slot`, which use only
-what the deciding player can see (own request + public state).
+what the deciding player can see (own request + public state). With a `belief`
+(`usage.SetBelief`) foes are estimated from usage data: stats, a likely item, and the
+threat over the moves they probably have rather than only the revealed ones.
 """
 
 from __future__ import annotations
@@ -53,25 +55,26 @@ class ActionFeaturizer:
     """decisions -> float32 [n, 2, N_SLOT_ACTIONS, ACTION_FEATURES]. Never raises:
     a decision whose features fail is left at zeros (counted in `failures`)."""
 
-    def __init__(self) -> None:
+    def __init__(self, belief=None) -> None:
         self.failures = 0
+        self.belief = belief
 
     def __call__(self, decisions: Sequence[Decision]) -> np.ndarray:
         out = np.zeros((len(decisions), 2, N_SLOT_ACTIONS, ACTION_FEATURES), dtype=np.float32)
         for i, d in enumerate(decisions):
             try:
-                self._fill(out[i], d)
+                self._fill(out[i], d, self.belief)
             except Exception:  # the estimate is a helper; a bad case must not stop training
                 self.failures += 1
                 _logger.debug("action features failed for %s %s", d.battle_id, d.side, exc_info=True)
         return out
 
     @staticmethod
-    def _fill(f: np.ndarray, d: Decision) -> None:
+    def _fill(f: np.ndarray, d: Decision, belief=None) -> None:
         mask = d.mask
         if mask is None or mask.auto:
             return
-        sit = situation(d)
+        sit = situation(d, belief)
         foes = sit.foes
         for s in range(2):
             legal = np.flatnonzero(mask.masks[s])

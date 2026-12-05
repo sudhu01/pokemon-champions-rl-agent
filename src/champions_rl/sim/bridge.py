@@ -24,6 +24,7 @@ from poke_env.battle import DoubleBattle
 
 from champions_rl.config import FORMAT_ID
 from champions_rl.dex import install_champions_dex
+from champions_rl.sim import speed
 from champions_rl.sim.worker import SimWorker
 
 Policy = Callable[[DoubleBattle], str]
@@ -40,6 +41,11 @@ class TrackedBattle(DoubleBattle):
       clock on every `[upkeep]` line, so its own start turn is always the current turn.
     - `preview_rows`: the observation encoder's cache of which team-preview row each
       seen opponent Pokémon belongs to.
+    - `move_order`: who used a move in the most recent turn that had moves, keyed like
+      `formes`, as (order, move id); order 0 moved first. Moves called by another move
+      or an ability (Copycat, Dancer...) are not counted; Round's pulled-forward move is.
+    - `speed_bounds`, `original_items`: evidence about opponent sets for the belief
+      (speed order and first-seen items, see sim/speed.py).
     """
 
     def __init__(self, *args: Any, **kwargs: Any):
@@ -47,6 +53,9 @@ class TrackedBattle(DoubleBattle):
         self.formes: Dict[str, str] = {}
         self.weather_start: int = 0
         self.preview_rows: Dict[str, int] = {}
+        self.move_order: Dict[str, Tuple[int, str]] = {}
+        self._order_turn = -1
+        speed.init_tracking(self)
 
 SIDES = ("p1", "p2")
 # Same set poke-env's Player skips, plus the open-team-sheet button the sim emits.
@@ -90,6 +99,16 @@ def feed_protocol(battle: DoubleBattle, text: str) -> FeedResult:
             _logger.warning("bigerror in %s: %s", battle.battle_tag, line)
         elif tag == "-mega":
             _handle_mega(battle, msg)
+        elif tag == "-copyboost" and len(msg) > 3:
+            # "|-copyboost|SOURCE|TARGET": SOURCE copies TARGET's stat stages (Psych Up).
+            # poke-env applies it the other way round.
+            if isinstance(battle, TrackedBattle):
+                _track(battle, tag, msg)
+            try:
+                battle.get_pokemon(msg[2]).copy_boosts(battle.get_pokemon(msg[3]))
+            except Exception:
+                result.parse_failures += 1
+                _logger.warning("could not apply %r in %s", line, battle.battle_tag)
         else:
             if isinstance(battle, TrackedBattle):
                 _track(battle, tag, msg)
@@ -112,12 +131,20 @@ _FORME_TAGS = {"switch", "drag", "replace", "detailschange"}
 
 
 def _track(battle: TrackedBattle, tag: str, msg: List[str]) -> None:
+    speed.track(battle, tag, msg)
     if tag in _FORME_TAGS and len(msg) > 3:
         battle.formes[msg[2][:2] + msg[2][3:]] = to_id(msg[3].split(",", 1)[0])
     elif tag == "-formechange" and len(msg) > 3:
         battle.formes[msg[2][:2] + msg[2][3:]] = to_id(msg[3])
     elif tag == "-weather" and "[upkeep]" not in msg:
         battle.weather_start = battle.turn
+    elif tag == "move" and len(msg) > 3:
+        if any(p.startswith("[from]") and ":" in p and p not in _ROUND_TAGS for p in msg[4:]):
+            return
+        if battle._order_turn != battle.turn:
+            battle._order_turn = battle.turn
+            battle.move_order = {}
+        battle.move_order[msg[2][:2] + msg[2][3:]] = (len(battle.move_order), to_id(msg[3]))
 
 
 def to_id(text: str) -> str:

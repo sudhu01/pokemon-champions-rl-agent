@@ -22,12 +22,14 @@ src/champions_rl/
   config.py            format ID, paths, server port (CHAMPIONS_FORMAT / SHOWDOWN_DIR env vars)
   dex.py               makes poke-env use the exported Champions data
   teams.py             team pool for self-play (mixed sources, validation, paste import)
-  usage.py             Smogon usage stats: team sampler, mutations, opponent-set belief
+  usage.py             Smogon usage stats: independent team sampler, mutations and belief (older runs)
+  sheets.py            open team sheets from public Bo3 replays
+  setlib.py            coherent set library, team generator and opponent-set belief
   players.py           random player for poke-env over websockets (smoke test)
   baselines/           evaluation baselines: random, max-damage, heuristic + damage estimate
   eval.py              fixed evaluation suite, seat-swapped matches, round robin
-  sim/                 direct simulator bridge: Node workers + poke-env state tracking
-  env/                 self-play env, action space + masks, observation encoders
+  sim/                 direct simulator bridge: Node workers + poke-env state tracking (+ speed/item evidence)
+  env/                 self-play env, action space + masks, observation encoders, belief evidence
   rl/                  battle model: network, action features, PPO, self-play trainer
 scripts/
   setup_showdown.ps1   clone/build Showdown and export the dex
@@ -38,7 +40,11 @@ scripts/
   eval_baselines.py    round robin between the baselines on the evaluation suite
   train_ppo.py         PPO self-play training for the battle model (checkpoint/resume)
   eval_ppo.py          a PPO checkpoint against the baselines on the evaluation suite
-  build_team_pool.py   build the self-play team pool from usage stats, pastes, mutations
+  critic_probe.py      is a run's critic undertrained? fits critics offline on frozen-policy games
+  scrape_team_sheets.py  download open team sheets from Champions Bo3 replays
+  build_set_library.py build the coherent set library from usage stats and team sheets
+  build_team_pool.py   build the self-play team pool (sheets, generated, mutants, random)
+  eval_belief.py       opponent-set belief accuracy on held-out real teams
 tests/
 ```
 
@@ -82,6 +88,7 @@ Fixes the bridge applies on top of poke-env:
 - poke-env's `-mega` handler re-derives the Mega forme and turns Champions' Mega-Z formes (Garchomp-Mega-Z, Lucario-Mega-Z) into the wrong Mega. The bridge keeps the forme from `detailschange` instead.
 - poke-env reads Round's `[from] move: Round` tag as a called move and crashes. The bridge parses it as the Pokémon's own move.
 - poke-env names moves by id, which Showdown rejects for locked moves (Outrage, recharge) in doubles. `players.fix_locked_moves` sends them by slot instead.
+- poke-env applies `-copyboost` (Psych Up) backwards, giving the target the user's stat stages. The bridge copies the target's stages to the user.
 - Showdown's own `inputLog` names locked moves without targets, so doubles battles that include one can't be replayed from it. The worker records the choice strings it accepted and replays those.
 
 ## Self-play environment
@@ -104,7 +111,7 @@ while True:
 - **Requests.** Move requests and forced switches (after a faint, U-turn, Eject Button) become decisions. `wait` requests are skipped. Team preview is picked uniformly at random inside the env, since the battle model trains on random selections. `teampreview="agent"` returns it as a 90-way decision instead.
 - **Actions** (`env/actions.py`). Each active slot picks one of 27 actions: move (4) × target (foe a, foe b, our other slot) × Mega flag, a switch to one of the 2 bench Pokémon, or pass. Moves that take no target (spread, self, field, locked moves) use the first target only. Slot 2 is picked after slot 1 under `joint_mask2`: the same bench Pokémon can't come in twice, only one Pokémon Mega Evolves, and in a forced switch with one replacement for two empty slots exactly one slot passes. Team preview is one categorical over 90 picks (which 4 × which 2 lead).
 - **Masks** come from the request JSON, not poke-env's `valid_orders`, and moves are sent by slot index (`move 2 1 mega`). If a Pokémon's only usable move targets an empty ally slot (Helping Hand after the ally fainted), that move is allowed, since Showdown accepts it and the move just fails.
-- **Actor observation** (`env/encoder.py`), only what the player can see. There are 10 rows: our 4 in request order, then the opponent's 6 in team-preview order. Unseen opponents carry only their species. Each row has 7 ids (species, item, ability, 4 moves) and 110 features: HP, status, boosts, slot, PP, disabled moves, volatile effects, Protect count and more. A 79-feature `field` vector covers weather, terrain, rooms, both sides' conditions with turn counts, the turn number and the request type. The species id is the *current* forme (Megas, Aegislash-Blade), which poke-env doesn't track for the opponent. `TrackedBattle` follows it from the protocol, and it also fixes poke-env's weather clock, which resets on every upkeep line.
+- **Actor observation** (`env/encoder.py`), only what the player can see. There are 10 rows: our 4 in request order, then the opponent's 6 in team-preview order. Unseen opponents carry only their species, unless the belief is on. Then every opponent row gets its unrevealed move slots filled with the most likely remaining moves, an unknown item or ability with the most likely one, and expected stats, all from the opponent-set belief (see *Team pool and opponent sets*). Probability columns say how sure each guess is, and `F_MOVE_KNOWN` still marks what was actually revealed. Each row has 7 ids (species, item, ability, 4 moves) and 110 features: HP, status, boosts, slot, PP, disabled moves, volatile effects, Protect count and more. A 79-feature `field` vector covers weather, terrain, rooms, both sides' conditions with turn counts, the turn number and the request type. The species id is the *current* forme (Megas, Aegislash-Blade), which poke-env doesn't track for the opponent. `TrackedBattle` follows it from the protocol, and it also fixes poke-env's weather clock, which resets on every upkeep line.
 - **Critic input.** The actor observation plus the opponent's 4 as the opponent's own request describes them (exact HP, stats, items, all moves). Both views live in the same process, so this costs no extra simulator output.
 - **Static tables** (`env/vocab.py`). Ids come from the dex export in sorted order. `Vocab.fingerprint` changes whenever any id does, so store it with checkpoints. `build_static_tables` gives per-species features (types, base stats) and per-move features (type, power, accuracy, priority, target, flags) for the network to look up. That keeps per-decision encoding small.
 
@@ -138,20 +145,66 @@ Both damage players beat random ~97% of the time. On random teams the heuristic 
 
 Checks (`tests/test_baselines.py`): the damage estimate against the Showdown oracle (median error < 3%, > 90% within 15%), hand-checked cases (Levitate, 4× vs ½×, spread, Champions stat formula, Mega-Z formes), no illegal choices and > 85% wins against random for both damage players, and an identical replay of the suite with a different worker count and concurrency.
 
-## Team pool
+## Team pool and opponent sets
 
-`uv run python scripts/build_team_pool.py --month 2026-11 --usage-format gen9championsvgc2026regmc` writes `data/teams/pool_<format>.jsonl` (one `{"packed", "export", "source"}` per line, ~40 s). Every team passes Showdown's validator (`showdown_tools/team_tools.js`). Until Smogon publishes Reg M-D stats (December's file, early January), `--usage-format` samples from M-C usage while every team is still validated for the current format. Load it with `TeamPool.from_file(path, source_weights={"usage": 0.5, "mutant": 0.35, "random": 0.15})`.
+Training teams and the battle model's guesses about opponent sets both come from one **set library**: complete sets (moves, item, ability, nature and spread together), because a set is built around a role and its parts go together. Choice Specs means no Protect. A Brave 0-Speed spread goes with Trick Room.
 
-Sources:
+```powershell
+uv run python scripts/scrape_team_sheets.py     # real team sheets from public Bo3 replays -> data/sheets/ (~1 replay/s, resumable)
+uv run python scripts/build_set_library.py      # -> data/sets/library_<format>.json (~15 s)
+uv run python scripts/build_team_pool.py        # -> data/teams/pool_<format>.jsonl (~1 min)
+uv run python scripts/eval_belief.py            # belief accuracy on held-out real teams
+```
 
-- **usage**: sampled from Smogon's monthly ladder stats (`smogon.com/stats/<month>/chaos/<format>-1500.json`, fetched once to `data/usage/`; Reg M-C November 2026 covers ~1.06M battles). The first species is drawn by usage. Each next one is drawn by its mean co-usage with the members already picked, plus a 5% share of plain usage. The rules: Species Clause on base species, at most one Mega, and Item Clause. Each set draws its ability, item, 4 moves (without replacement) and Stat Point spread from that species' own distributions. Options under 1% are dropped. Megas come from their battle-forme entries (`Metagross-Mega`), and `team_tools.js` turns them back into base species + stone.
-- **paste**: real teams from Showdown export / pokepaste text (`--pastes <folder of .txt>`; a file may hold several teams separated by `=== [format] name ===` headers). pokebase.app's team listings are disallowed in its robots.txt, so nothing is scraped from it.
-- **mutant**: usage-guided edits of usage/paste teams (`mutate_team`: swap a move, item, ability, spread or a whole member chosen by co-usage), 2 edits per team by default.
+**Team sheets** (`sheets.py`). The Champions Bo3 formats force Open Team Sheets: each replay's log has every Pokémon's species, item, ability, four moves and nature. Only Stat Points are hidden. `replay.pokemonshowdown.com` has no robots.txt. Only one game per Bo3 series is fetched, and a player's repeated team counts once. Player names are not stored; a short hash is kept for de-duplication only. Current data: 820 Reg M-D sheets (every Bo3 series since the format opened on 2 December) and 2,132 Reg M-C ones. The scrape was stopped at about 2,000 M-C series and can be resumed for more.
+
+**Set library** (`setlib.py`). For each of the 338 species legal in M-D:
+- **Real sets** from the sheets (17.7k sets). M-D sheets count double.
+- **Model sets** from a role-aware sampler, which fills the tail and covers species with few sheets. It draws a nature, then an item, then four moves one at a time. Each pick is weighted by the species' own usage (chaos marginals blended with sheet marginals, nothing cut off) times lifts learned from the sheets across all species: move × nature, item × nature, item × move (Choice Specs × status moves 0.27, Assault Vest × status 0.10) and move × move within a species. Each lift compares observed counts with what independence *within each species* predicts. That measures how parts go together, not which species are common.
+- **A species' prior mixes the two**: λ·real + (1 − λ)·model, with λ = n/(n + 20) for n sheet sets.
+- **Nature filter** (`nature_fits`): when the library loads, model sets whose nature fights their moves are dropped: a raised Attack with no physical attack (Adamant with Draco Meteor and Hyper Voice), a raised Special Attack with no special attack, a lowered stat that 2+ attacks use while no attack uses the other (a support with one weak attack may lower it), or a raised Speed on a Trick Room setter. Real sheet sets are kept as players built them (0.4% of them break a rule, e.g. Timid Trick Room Indeedee). That removed 2.8% of model-set weight; clashing sets in the pool's usage teams fell from 79 to 57 of 18,000, all of the rest real sheet sets.
+- **Spreads**: chaos spreads are grouped by nature and by where the points went (each stat bucketed 0–3 / 4–15 / 16–27 / 28–32). Every spread is kept; the old 1% cutoff dropped 43% of spread usage. A set's spread is drawn from its nature's groups weighted by its moves (`spread_weight`): weight 0 for any points (4+) in Attack without a physical move (Fake Out and Foul Play don't count), in Special Attack without a special move, or in Speed on a Trick Room setter, and for unset spreads (under 60 of the 66 points; 0.6% of chaos usage); ×2 for 16+ in the attacking stat that 2+ moves use. When nothing is left, or the species has no chaos spreads for that nature (~20% of species-weighted sets, mostly rare species), `heuristic_spread` builds one from the set: the attacking stat its moves use (Body Press: Defence); full Speed with a Speed-raising nature, Choice Scarf or Focus Sash, none under Trick Room, a Speed-lowering nature or a speed-doubling ability, otherwise full for a base-80+ attacker; the rest into HP and bulk (toward the nature's raised stat, Special Defence with Assault Vest, evenly for supports); never the stat the nature lowers.
+- **Team-context lifts** come from the sheets' whole teams. For example, a slow nature is 1.7× as likely when a teammate provides Trick Room. The same goes for Tailwind, sun, rain, sand and snow, acting on natures, moves and abilities.
+
+**Pool sources** (every team passes Showdown's validator, `showdown_tools/team_tools.js`):
+- **sheet**: the real teams, with Stat Points drawn from the species' spread groups for the sheet's nature and moves. 2,650 of 2,660 distinct teams validate. Some M-C teams fail because M-D removed a species or move.
+- **usage**: generated teams. Species are drawn by co-usage (chaos teammates blended with sheet co-occurrence); Species Clause, Item Clause, at most one Mega. Each set is a whole library set, then re-drawn once given what its teammates provide (`sample_library_team`). 3,000 teams, 100% valid.
+- **mutant**: real sheet teams with 1–3 members replaced (45% / 35% / 20%) by Pokémon that fit the rest (`replace_members`). The new species is drawn by its synergy with *every* remaining member (geometric mean of teammate rates: chaos co-usage blended with sheet co-occurrence), its set from its library sets re-weighted by what the team provides. The team keeps its archetype: replacing the only Trick Room, Tailwind or weather setter requires a replacement that sets it too, and nothing new may clash (a second weather, Trick Room on a Tailwind team or the reverse, one set bringing two weathers). Hard cores (Tatsugiri + Dondozo) stay together; Mega stones count their Mega's ability (Mega Froslass sets snow). On 3,594 test mutants: 0 new clashes, 0 lost archetype features; mutants show the real teams' own rates of two weathers (4–5%) and Trick Room + Tailwind (13%), both inherited from the parent. `--mutant-mode edit` gives the old small edits of sheet and usage teams (`mutate_library_team`; the cpu5 pool, kept as `pool_<format>_cpu5.jsonl`).
+- **paste**: real teams from Showdown export text (`--pastes`).
 - **random**: random legal teams (`random_team.js`).
 
-Limitations: the chaos files only hold per-species marginals, so a set's moves, item and spread are drawn independently. You get plausible sets, not exact copies of real ones. For example, a sampled set can pair a special spread with physical moves when the species runs both. Real pastes fill that gap.
+`--sampler independent` builds usage and mutant teams the old way (each part drawn on its own; `usage.sample_usage_team` / `mutate_team`). The old pool is kept as `pool_<format>_independent.jsonl`. Load a pool with `TeamPool.from_file(path, source_weights={"sheet": 0.4, "usage": 0.3, "mutant": 0.15, "random": 0.15})`.
 
-**Opponent-set belief** (`usage.SetBelief`). `posterior(species, revealed_moves, item, ability)` gives P(has move) for every move, plus item, ability and spread distributions. Revealed moves get probability 1. The remaining 4 − r slots are shared among the unrevealed moves in proportion to usage, with each probability capped at 1. The baselines and encoder don't use it yet.
+How often generated sets do something real players almost never do, as a share of sets:
+
+| | Choice item + Protect | Trick Room + Speed nature | −Atk nature, 2+ physical attacks | Distinct moves (usage + mutant) |
+|---|---|---|---|---|
+| Real sheets (M-D) | 0.16% | 0.06% | 0.14% | |
+| Old pool (independent) | 4.0% | 0.67% | 0.37% | 393 |
+| New pool, usage teams | 0.29% | 0.24% | 0.18% | 466 |
+
+**Opponent-set belief** (`setlib.LibraryBelief`, drop-in for the old `usage.SetBelief`). It starts from the species' prior sets and multiplies each by 10⁻³ for every fact it contradicts: a revealed move it lacks, a different item or ability. Contradicted sets fade instead of vanishing, so an off-library set still gets the closest sets' guesses. Then:
+- **Team context.** P(a teammate provides Trick Room, Tailwind or weather) comes from the other team-preview species and anything they revealed. It re-weights each set through the team lifts.
+- **Speed order** (`sim/speed.py`). When one of ours and one of theirs use same-priority moves in a turn, the order bounds the foe's Speed × item multiplier (Choice Scarf ×1.5, Iron Ball ×0.5). Sets whose spreads can't fit lose weight, and the expected stats follow. Only clean comparisons count. Skipped: status, healing or order-changing moves, possible speed abilities in play, Illusion teams, Speed Swap, Skill Swap, Transform, and the rest of any turn in which something changed speed or order.
+- **Items.** `TrackedBattle.original_items` remembers the first item seen on a Pokémon, so a berry that was eaten or an item that was knocked off still counts. Items that changed hands (Trick, Thief) become unknown.
+- **Moves.** Revealed moves have probability 1. The rest are read off the weighted sets and share the remaining 4 − r slots, with 2% spread over the species' whole legal movepool, so no legal move is ever impossible.
+- **Before Mega Evolution**, a base forme also covers its Mega sets (holding the stone), weighted by forme usage.
+- **Output.** The posterior also holds expected stats, a nature distribution and the 16 likeliest whole movesets. The baselines' threat estimate (used by the action features) takes the expected best attack over those movesets instead of treating moves as independent.
+
+`env/belief_view.py` gathers that evidence from a player's view for the encoder and the action features. Checkpoints trained with the old belief (3-element `belief_usage`, e.g. cpu4) still get exactly the inputs they were trained on.
+
+Accuracy on held-out real M-D teams (`scripts/eval_belief.py`: 15% of M-D teams held out by team, library built without them, 492 sets both beliefs cover, scored before Mega Evolution). Precision is the share of the belief's top guesses for the still-hidden moves that are right:
+
+| Revealed | Old (independent) | New | New + team context | Item top-1 (old / new) |
+|---|---|---|---|---|
+| 0 moves | 0.735 | 0.794 | 0.800 | 0.34 / 0.62 |
+| 2 moves | 0.687 | 0.789 | 0.789 | 0.34 / 0.68 |
+| 3 moves | 0.640 | 0.748 | 0.748 | 0.34 / 0.69 |
+| 3 moves + item | 0.630 | 0.766 | 0.762 | |
+
+The old belief gets worse as moves are revealed and ignores a revealed item. The new one uses both. Team context adds about half a point. Over 400 random-team battles (all items and abilities), every speed bound held the foe's true Speed. Encoding plus action features cost ~2.0 ms per decision, against ~1.2 ms with the old belief.
+
+The rare-move side of the tail is handled in the network: with `--net '{"shared_rare_moves": true}'`, moves that fill under 0.005% of move slots (by library usage) share one learned embedding. They are then read through their static data (type, power, accuracy, priority, target, flags) rather than an embedding that has barely been trained.
 
 Baselines on usage teams (`scripts/eval_baselines.py --teams data/teams/pool_gen9championsvgc2026regmc.jsonl --source usage`, suite `f5c3558aa975`):
 
@@ -163,7 +216,13 @@ Baselines on usage teams (`scripts/eval_baselines.py --teams data/teams/pool_gen
 
 With realistic teams (Fake Out, Protect, Tailwind, Trick Room and Intimidate are common), the heuristic now beats max-damage, unlike on random teams. Battles are shorter, at ~6 turns.
 
-Checks (`tests/test_teams.py`): usage parsing, ≥95% of sampled teams and mutants validate (mutants differ from their parent), paste import, including a broken paste, the belief update, and pool source weights.
+Checks (`tests/test_teams.py`): usage parsing, ≥95% of sampled teams and mutants validate (mutants differ from their parent), paste import, including a broken paste, the independent belief update, and pool source weights. `tests/test_setlib.py`:
+- team-sheet parsing, and spread groups keeping every spread
+- the library holding whole sets and learning the Choice-item lift
+- the belief: Choice Specs cuts Protect, the tail floor, Mega sets before evolution, speed bounds moving expected Speed, team context (Trick Room raises slow natures)
+- ≥95% of generated teams and ≥90% of mutants validate
+- protocol-level speed bounds (priority and mid-turn speed changes ignored, Speed Swap), remembered items, and Psych Up
+- in `tests/test_env.py`, every speed bound holding the foe's true Speed over real battles, with both beliefs
 
 ## Battle model: PPO self-play
 
@@ -175,11 +234,12 @@ uv run python scripts/train_ppo.py --name cpu1 --updates 80 --resume        # co
 uv run python scripts/eval_ppo.py runs/ppo/cpu1/checkpoints/update_00080.pt --matchups 1000
 ```
 
-**Network** (`rl/network.py`, ~425k parameters at the CPU default `d_model=64`).
+**Network** (`rl/network.py`, ~467k parameters at the CPU default `d_model=64`, memory included).
 - **Rows.** Each Pokémon row becomes a token built from its species (a learned embedding plus static base stats and types), item, ability, four moves (each a learned embedding plus static move data, PP, disabled and known flags) and its battle-state features. A field token is added, and a 2-layer transformer mixes the tokens.
 - **Actor.** Slot 1 scores its 27 actions with a query from its own token and the global token. Each action is described by the move token, the target token (foe a, foe b or ally, located through the slot features, or the bench Pokémon for a switch), the Mega flag and the action features. Slot 2 is scored the same way, with slot 1's chosen action added to its query, so the policy is P(a1)·P(a2 | a1) under `joint_mask2`.
-- **Critic.** A separate transformer over the actor's rows plus the opponent's four exact rows (asymmetric actor-critic).
-- **Memory.** The actor sees only the current observation. A recurrent core over the turn history is not built yet.
+- **Critic.** A separate transformer over the actor's rows plus the opponent's four exact rows (asymmetric actor-critic). `--net '{"critic_d_model": 128, "critic_layers": 3}'` sizes it apart from the actor (feed-forward width scales with it); `critic_view: "actor"` gives it only the actor's observation. The critic only runs during the update, so a bigger one doesn't slow collection.
+- **Memory** (`memory=64`, from cpu4 on). A GRU runs over one side's decisions in a battle. Its input is the actor's summary of the observation plus our previous two slot actions; its output is added to the token the slot queries read. The output starts at zero, so a fresh network acts memoryless. Acting steps it one decision at a time, and training replays whole trajectories. The critic stays memoryless.
+- **Rare moves** (`shared_rare_moves`, cpu5). Moves under `--rare-move-share` (0.005%) of move slots share one learned embedding and are read through their static data. The map is saved with the weights.
 
 **Action features** (`rl/features.py`). For every (slot, action) pair, the baselines' damage estimate supplies:
 - expected damage to each foe and to the ally, plus the KO flags
@@ -189,11 +249,14 @@ uv run python scripts/eval_ppo.py runs/ppo/cpu1/checkpoints/update_00080.pt --ma
 These features use only what the player can see. Without them the network would have to learn the damage formula and the type chart from wins and losses alone, which takes far more battles than a CPU run has.
 
 **Training** (`rl/trainer.py`, `rl/ppo.py`).
-- **Opponents.** 80% of battles are mirrors (the learner plays both sides, and both trajectories are trained on). 20% are against a past checkpoint: snapshots are taken every 5 updates and the last 10 are kept, and only the learner's side is trained on.
+- **Opponents.** Self-play only: 80% of battles are mirrors (the learner plays both sides, and both trajectories are trained on), 20% are against a past checkpoint (snapshots every 5 updates, the last 10 kept; only the learner's side is trained on). The scripted players are benchmarks, not training opponents (cpu2–cpu5 also trained against heuristic 15% / maxdamage 5%, `--baselines`).
+- **Paired games** (`paired`, from cpu6). Every matchup is played twice with the teams swapping seats, the same battle seed, and each team bringing the same four and leads in both games. The partner game starts at a random later point, at least `--pair-min-gap` (32) battle starts after the first, never straight after. Each game is credited with its own result: the critic sees both whole teams, so it already accounts for team strength. `--paired-credit` instead credits (own result − what the same team got in the other game) / 2 and holds trajectories until the partner game ends. The first cpu6 attempt (kept as `runs/ppo/cpu6_pairedcredit`) used that and stalled: on the balanced pool the same team won both games only 60% of the time (301 pairs), so 60% of games scored 0, about half of the credit's variance was the other game's luck, and the critic explained 2% of returns after 12 updates (cpu5: 40%). `--no-paired` gives single games.
 - **Rewards.** ±1 for a win or loss, plus potential-based HP-difference shaping (coefficient 0.5, annealed to 0 by update 60). Advantages use GAE (γ 0.99, λ 0.95), with values recomputed by the current critic before each update.
-- **Update.** One update per 8,192 learner decisions: 4 epochs of 1,024-step minibatches, clip 0.2, early stop when KL exceeds 0.05.
-- **Teams.** Drawn from the pool (usage 0.5, mutant 0.35, random 0.15). Team preview is uniformly random. The teams of the 100-matchup evaluation suite are held out of training.
+- **Update.** One update per 8,192 learner decisions: 4 epochs of 1,024-step minibatches, clip 0.2, early stop when KL exceeds 0.05. `value_epochs` adds critic-only epochs after them. By default one Adam group and one gradient clip (0.5) cover the whole network; `--ppo '{"critic_lr": ..., "critic_max_grad_norm": ...}'` (either one) gives the critic its own learning rate and clip, and clips the actor on its own. Resuming with the split switched on or off keeps Adam's moments.
+- **Teams.** Drawn from the pool: sheet 0.47, usage 0.35, mutant 0.18, no random teams (cpu5: sheet 0.4, usage 0.3, mutant 0.15, random 0.15; cpu1–cpu4: the old pool, usage 0.5, mutant 0.35, random 0.15). Random teams lose 97–98% of games against sheet or usage teams, and cpu5's critic calls those games at the first decision (EV 0.85–0.89); every pairing among sheet, usage and mutant teams is close (first-decision EV 0.02–0.13, the sheet side wins 47–55%). With random at 0.15 per side, about 28% of training battles were foregone. Team preview is uniformly random. The 100-matchup evaluation suite is drawn from the real sheet teams (cpu1–cpu4: the old usage teams), and its teams are held out of training.
+- **Belief.** `--belief-library` (default `data/sets/library_<format>.json`) gives the coherent belief; `--belief-library ''` the old independent one. The checkpoint records which, and `load_policy` rebuilds it.
 - **Checkpoints.** `latest.pt` is written atomically every 5 updates and on Ctrl+C. It holds the network, optimizer, league, counters and every RNG state, so `--resume` continues the run; `--ppo '{"lr": ...}'` can change the learning rate on resume. A weights-only `update_XXXXX.pt` is kept for each checkpoint, and it is stored with the vocab fingerprint.
+- **Evaluation.** Every 20 updates (`--eval-every`) the greedy policy plays the 100-matchup suite (both seats) against five scripted benchmarks: heuristic, maxdamage, cautious, pivot and speedcontrol (`--eval-opponents`). The three styles are heuristic variants (`baselines/policies.py`): **cautious** fears incoming damage twice as much and rewards a Protect that blocks a threat (Protect 21% of slot actions vs the heuristic's 9–11%); **pivot** has no switch cost and values the incoming Pokémon's matchup on move turns (switches 4.9% vs 0.7%); **speedcontrol** values Tailwind / Trick Room 6× and Speed-lowering moves (speed control 4.0% vs 2.0%). Each scores 49–51% against the heuristic (200 sheet matchups, both seats); cautious and pivot beat maxdamage 59%, as the heuristic does.
 - **Logging.** Every update appends a row to `metrics.jsonl`, and so does every evaluation, which also records the suite fingerprint.
 
 **First CPU run** (`runs/ppo/cpu1`, dev laptop, 3 Node workers, 1 Python process). It ran 80 updates: 657k learner decisions and 43k battles in 69 minutes of training time. The learning rate was 3e-4 for updates 1–25, 1e-3 for 26–60 (resumed), and 3e-4 again for 61–80. The entropy coefficient was 0.01, then 0.005 from update 26. The greedy policy against the baselines on usage teams (suite `n1000-s0`; its first 100 matchups are the held-out training-eval suite):
@@ -217,7 +280,30 @@ Rows with ± are 2,000 games each (1,000 matchups × both seats).
 - **Cost.** An update takes ~25 s of collection plus ~20 s of PPO on the CPU. Collection runs at ~23 battles/s (~330 learner decisions/s), and 60% of it is spent in the learner's own Python: encoding, action features and the network, about 1.8 ms per decision.
 - **Errors.** 0 illegal choices and 0 action-feature failures over the whole run.
 
-Next levers, in the likely order of payoff: much more experience and a bigger network (657k decisions is about an hour of one laptop); several actor processes per learner (one Python process is the bottleneck); feeding the opponent-set belief (`usage.SetBelief`) into the observation; and a recurrent core.
+**Belief on vs off** (`runs/ppo/cpu2` and `runs/ppo/cpu4`: the same config and seed, 100 updates and ~820k decisions each, and only cpu4 has `belief=True`). On the 100-matchup training-eval suite, where each point is 200 games and about ±5 points, the run with the belief did no better. Over updates 50–100 it averaged 51% against max-damage and 49% against the heuristic, vs 56% and 52% without it. Runs cpu1–cpu3 never had the belief and plateaued anyway (cpu3 still sits at ~55% against both after 200 updates and 1.6M decisions), so the belief's defects are not what holds training back. A belief built from coherent sets may still help once the training teams are coherent too.
+
+**Coherent sets** (`runs/ppo/cpu5`: cpu4's config and seed, GRU memory included, plus the set-library belief, the new pool and shared rare-move embeddings; 100 updates in 80 minutes, 0 illegal choices, 0 feature failures). Both final checkpoints were played on both suites, 500 matchups × both seats = 1,000 games per cell, ±2.5 points (`scripts/eval_ppo.py --matchups 500`):
+
+| update 100 | vs max-damage, old suite | vs max-damage, new suite | vs heuristic, old suite | vs heuristic, new suite |
+|---|---|---|---|---|
+| cpu4 (independent belief, old pool) | 55.1% | 55.0% | 49.5% | 48.1% |
+| cpu5 (coherent belief, new pool) | 54.0% | 57.3% | 48.7% | 48.7% |
+
+"Old suite" is drawn from the old pool's usage teams (`pool_<format>_independent.jsonl --source usage`); "new suite" from real sheet teams (`--source sheet`). Each run trained on teams from its own suite's pool except the first 100 matchups, so each has a small home advantage on one suite. The scores are within noise of each other. Coherent opponents and a more accurate belief did not break the plateau at this scale, which fits the cpu2/cpu4 result above. Play did change: cpu5 uses Protect more (4–6% of slot actions vs 2–4%), Fake Out on turn 1 more (7.4% vs 5.2%) and speed control more (1.5% vs 0.4%), and switches less (0.5% vs 1.9%).
+
+**Rollout size** (`runs/ppo/bs4096`, `runs/ppo/bs16384`: cpu5's config and seed with 4,096 or 16,384 learner decisions per update, ~820k decisions each). Every schedule that counts in updates was rescaled to cover the same number of decisions as in cpu5 (shaping and entropy annealing, snapshot interval, evaluation and checkpoint interval; for 16,384 the snapshots are every 2 updates and 12 are kept, since 2.5 isn't possible). Minibatch (1,024) and epochs (4) stay fixed, so each decision gets the same number of gradient steps. Greedy play on the sheet suite (`--source sheet`), at matched experience; 500 matchups (±2.4) at the first three points and 1,000 matchups (±1.7) at the end:
+
+| decisions | 4,096 vs max-damage / heuristic | 8,192 (cpu5) | 16,384 |
+|---|---|---|---|
+| ~205k | 52.4% / 44.7% | 50.7% / 43.1% | 49.9% / 41.6% |
+| ~410k | 54.1% / 46.5% | 54.4% / 47.2% | 52.8% / 44.1% |
+| ~615k | 54.0% / 46.1% | 55.3% / 45.7% | 54.6% / 45.7% |
+| ~820k | 57.1% / 47.9% | 57.6% / 48.3% | 57.6% / 46.9% |
+| wall time | 94 min | 80 min | 89 min |
+
+Rollout size doesn't change where the agent ends up: the final scores are within 1.4 points of each other, inside the noise. 16,384 is 1–3 points behind early on, since half as many updates move the policy less (entropy 1.31 at the end vs 0.96 and 0.79), but it catches up by 820k. 4,096 is slightly ahead early, within noise, and is the slowest in wall time. This is one seed per setting, so gaps of 1–3 points can't be separated from seed noise. 8,192 stays the default; larger rollouts are safe when more actors feed one learner.
+
+Next levers, in the likely order of payoff: much more experience and a bigger network (657k decisions is about an hour of one laptop); several actor processes per learner (one Python process is the bottleneck); and a larger evaluation (the 200-game training evals swing ±5 points, more than most changes tested so far).
 
 Checks (`tests/test_ppo.py`):
 - GAE against a direct sum, and the shaping telescoping to the outcome.

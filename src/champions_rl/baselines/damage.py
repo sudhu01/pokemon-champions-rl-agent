@@ -90,9 +90,15 @@ class Combatant:
 
     def has_ability(self, ability: str) -> float:
         """Probability the Pokémon has `ability` (uniform over the possible ones)."""
-        if not self.abilities:
-            return 0.0
-        return sum(1 for a in self.abilities if a == ability) / len(self.abilities)
+        # Hot path (dozens of calls per damage estimate): keep the shares per abilities tuple.
+        cached = self.__dict__.get("_ability_shares")
+        if cached is None or cached[0] is not self.abilities:
+            n = len(self.abilities)
+            shares: Dict[str, float] = {}
+            for a in self.abilities:
+                shares[a] = shares.get(a, 0.0) + 1.0 / n
+            cached = self.__dict__["_ability_shares"] = (self.abilities, shares)
+        return cached[1].get(ability, 0.0)
 
 
 @dataclass
