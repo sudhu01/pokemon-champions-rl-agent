@@ -111,7 +111,8 @@ def main() -> None:
             results.append({"a": r.a, "b": r.b, "score": r.score, "ci95": r.ci95, "wins": r.wins,
                             "losses": r.losses, "ties": r.ties, "games": r.games, "mean_turns": r.mean_turns,
                             "held_out_score": float(np.mean(held)) if held else None,
-                            "seconds": r.seconds, "env_stats": r.stats, "tactics": r.tactics})
+                            "seconds": r.seconds, "pair_scores": r.pair_scores, "env_stats": r.stats,
+                            "tactics": r.tactics})
     finally:
         for w in workers:
             w.close()

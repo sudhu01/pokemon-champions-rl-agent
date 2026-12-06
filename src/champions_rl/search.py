@@ -133,9 +133,35 @@ class _View:
         self.kind = Kind.SWITCH if (view.last_request or {}).get("forceSwitch") else Kind.MOVE
 
 
+def random_joint(mask1: np.ndarray, mask2_raw: np.ndarray, exclusive: bool, rng: random.Random,
+                 avoid: Sequence[Tuple[int, int]], tries: int = 10) -> Optional[Tuple[int, int]]:
+    """A legal (a1, a2) drawn uniformly per slot (slot 1, then slot 2 given it), not in `avoid`."""
+    legal1 = np.flatnonzero(mask1)
+    for _ in range(tries):
+        a1 = int(rng.choice(legal1))
+        m2 = joint_mask2(mask2_raw[None], np.array([a1]), np.array([exclusive]))[0]
+        legal2 = np.flatnonzero(m2)
+        if not len(legal2):
+            continue
+        a = (a1, int(rng.choice(legal2)))
+        if a not in avoid:
+            return a
+    return None
+
+
 class SearchPolicy(TorchPolicy):
+    """Search player. For data generation (`champions_rl.distill`):
+      explore - extra candidates per decision, legal joint actions drawn uniformly outside
+                the policy's top K, so the search can find what the network ranks low;
+      play_temp / explore_turns - in the first `explore_turns` turns, play an action drawn
+                from softmax(scores / play_temp) over the candidates instead of the best;
+      record  - keep, per decision of the last call, everything training needs in
+                `last_steps` (observation with critic rows, masks, candidates and their
+                search scores, the action played)."""
+
     def __init__(self, net: BattleNet, encoder: Any, featurizer: Any, k_ours: int = 4, k_theirs: int = 4,
-                 samples: int = 2, mode: str = "prior", seed: int = 0, fair: bool = False):
+                 samples: int = 2, mode: str = "prior", seed: int = 0, fair: bool = False, explore: int = 0,
+                 play_temp: float = 0.0, explore_turns: int = 0, record: bool = False):
         super().__init__(net, encoder, featurizer, greedy=True, seed=seed)
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
@@ -144,30 +170,41 @@ class SearchPolicy(TorchPolicy):
         if fair and not coherent(self.belief):
             raise ValueError("fair search samples opponent sets from the set-library belief (LibraryBelief)")
         self.k_ours, self.k_theirs, self.samples, self.mode, self.seed = k_ours, k_theirs, samples, mode, seed
+        self.explore, self.play_temp, self.explore_turns, self.record = explore, play_temp, explore_turns, record
+        self.rng = random.Random(seed)
+        self.last_steps: List[Dict[str, np.ndarray]] = []
+        self.rejections: List[Dict[str, Any]] = []  # the first rejected leaves, for debugging
         self.stats = {"decisions": 0, "leaves": 0, "changed": 0, "rejected": 0, "seconds": 0.0,
-                      "sim_seconds": 0.0, "value_seconds": 0.0, "forced": 0, "failed_samples": 0}
+                      "sim_seconds": 0.0, "value_seconds": 0.0, "forced": 0, "failed_samples": 0,
+                      "explored_best": 0, "sampled_play": 0}
+
+    @property
+    def n_candidates(self) -> int:
+        return self.k_ours + self.explore
 
     # --- network passes ---------------------------------------------------------------
 
     @torch.no_grad()
-    def _our_context(self, decisions: Sequence[Decision]) -> Tuple[ActorContext, Optional[torch.Tensor]]:
-        """Actor context with this policy's memory, and the new memory states."""
-        obs = self.observe(decisions, critic=False)
+    def _our_context(self, decisions: Sequence[Decision]) -> Tuple[ActorContext, Optional[torch.Tensor], Dict[str, np.ndarray]]:
+        """Actor context with this policy's memory, the new memory states, and the
+        observation (with critic rows and the previous actions when recording)."""
+        obs = self.observe(decisions, critic=self.record)
         ctx = self.net.actor_context(to_tensors(obs, ACTOR_KEYS, self.device))
-        if not self.net.cfg.memory:
-            return ctx, None
         n = len(decisions)
-        self.calls += 1
-        h = self.net.initial_state(n, self.device)
         prev_a1 = np.full(n, NO_ACTION, dtype=np.int64)
         prev_a2 = np.full(n, NO_ACTION, dtype=np.int64)
+        obs["prev_a1"], obs["prev_a2"] = prev_a1, prev_a2
+        if not self.net.cfg.memory:
+            return ctx, None, obs
+        self.calls += 1
+        h = self.net.initial_state(n, self.device)
         for j, d in enumerate(decisions):
             state = self.memory.get((d.battle_id, d.side))
             if state is not None:
                 h[j], prev_a1[j], prev_a2[j] = state[0], state[1], state[2]
         x = self.net.memory_input(ctx, torch.from_numpy(prev_a1), torch.from_numpy(prev_a2))
         h = self.net.memory_step(x, h)
-        return self.net.with_memory(ctx, h), h
+        return self.net.with_memory(ctx, h), h, obs
 
     @torch.no_grad()
     def _their_context(self, decisions: Sequence[Decision]) -> ActorContext:
@@ -224,7 +261,7 @@ class SearchPolicy(TorchPolicy):
             for s in range(self.samples):
                 det = sample_opponent(d.view, self.belief, self._det_rng(d, s))
                 w = commands.setdefault(id(d.worker), (d.worker, [], []))
-                w[1].append({"op": "prepare", "id": d.battle_id, "key": f"s{s}", "side": other, **det})
+                w[1].append({"op": "prepare", "id": d.battle_id, "key": f"{d.side}s{s}", "side": other, **det})
                 w[2].append((n, s))
         for worker, cmds, keys in commands.values():
             for resp, (n, s) in zip(worker.request(cmds), keys):
@@ -256,8 +293,15 @@ class SearchPolicy(TorchPolicy):
         for d in decisions:
             if d.kind == Kind.TEAMPREVIEW or d.mask is None or d.worker is None:
                 raise ValueError("SearchPolicy needs move/switch decisions from SelfPlayEnv (Decision.worker)")
-        ctx, h = self._our_context(decisions)
+        ctx, h, obs = self._our_context(decisions)
         ours = top_joint(self.net, ctx, decisions, self.k_ours)
+        if self.explore:
+            for n, d in enumerate(decisions):
+                for _ in range(self.explore):
+                    a = random_joint(d.mask.masks[0], d.mask.masks[1], d.mask.pass_exclusive, self.rng,  # type: ignore[union-attr]
+                                     [(c[0], c[1]) for c in ours[n]])
+                    if a is not None:
+                        ours[n].append((a[0], a[1], float("nan")))
         active = [n for n in range(len(decisions)) if len(ours[n]) > 1]  # others have nothing to choose
 
         # The opponent's decision per (decision, sample): its own (perfect information), or
@@ -297,7 +341,7 @@ class SearchPolicy(TorchPolicy):
                         if t is not None:
                             leaf[other] = to_choice(o.mask, t[0], t[1])  # type: ignore[union-attr]
                         if self.fair:
-                            leaf["snapshot"] = f"s{s}"
+                            leaf["snapshot"] = f"{d.side}s{s}"  # per side: both may search the same battle at once
                         spec.append(leaf)
                         mine.append(_Leaf(n, i, j, s))
             w = commands.setdefault(id(d.worker), (d.worker, [], []))
@@ -308,12 +352,16 @@ class SearchPolicy(TorchPolicy):
         t_sim = time.perf_counter()
         views: List[_View] = []
         for worker, cmds, groups in commands.values():
-            for resp, group in zip(worker.request(cmds), groups):
-                for leaf, out in zip(group, resp["leaves"]):
+            for resp, cmd, group in zip(worker.request(cmds), cmds, groups):
+                for leaf, out, leaf_spec in zip(group, resp["leaves"], cmd["leaves"]):
                     d = decisions[leaf.d]
                     other = "p2" if d.side == "p1" else "p1"
                     if not out["ok"]:
                         self.stats["rejected"] += 1
+                        if len(self.rejections) < 50:
+                            errors = [ln for side in ("p1", "p2") for ln in (out.get(side) or "").split("\n")
+                                      if ln.startswith("|error|")]
+                            self.rejections.append({"leaf": leaf_spec, "candidate": leaf.i, "errors": errors or out.get("error")})
                         leaf.value = float("nan")
                         continue
                     if out["ended"]:
@@ -346,16 +394,27 @@ class SearchPolicy(TorchPolicy):
                 m = tables[key] = np.zeros((len(ours[leaf.d]), len(theirs[key])))
             m[leaf.i, leaf.j] = leaf.value
         actions: List[Action] = []
+        self.last_steps = []
+        active_set = set(active)
         for n, d in enumerate(decisions):
-            best = 0
-            if n in active:
-                per_sample = [(tables[(n, s)], theirs[(n, s)]) for s in range(self.samples) if (n, s) in tables]
-                best = self._choose(per_sample) if per_sample else 0
+            best, scores, values = 0, None, None
+            per_sample = [(tables[(n, s)], theirs[(n, s)]) for s in range(self.samples) if (n, s) in tables]
+            if n in active_set and per_sample:
+                scores, values = self._scores(per_sample)
+                best = int(np.argmax(scores))
                 self.stats["changed"] += best != 0
+                self.stats["explored_best"] += best >= self.k_ours
+                if self.play_temp > 0 and d.turn <= self.explore_turns and self.mode == "prior":
+                    p = np.exp((scores - scores.max()) / self.play_temp)
+                    played = int(self.rng.choices(range(len(p)), weights=p.tolist())[0])
+                    self.stats["sampled_play"] += played != best
+                    best = played
             else:
                 self.stats["forced"] += 1
             a1, a2, _ = ours[n][best]
             actions.append((a1, a2))
+            if self.record:
+                self.last_steps.append(self._step_record(obs, n, d, ours[n], scores, values, best))
             if h is not None:
                 self.memory[(d.battle_id, d.side)] = [h[n], a1, a2, self.calls]
         if h is not None and self.calls % 500 == 0:
@@ -369,10 +428,12 @@ class SearchPolicy(TorchPolicy):
         self.stats["seconds"] += time.perf_counter() - t0
         return actions
 
-    def _choose(self, per_sample: List[Tuple[np.ndarray, List[Optional[Joint]]]]) -> int:
-        """Our action from each sample's payoff table [ours, theirs] (averaged over samples).
-        A rejected leaf (NaN) rules out our action; a column with no valid leaf scores 0."""
-        scores = []
+    def _scores(self, per_sample: List[Tuple[np.ndarray, List[Optional[Joint]]]]) -> Tuple[np.ndarray, np.ndarray]:
+        """Per our candidate, from each sample's payoff table [ours, theirs] averaged over
+        samples: the score `mode` picks by (the best is played), and the expected value
+        against the opponent model ("prior" scores). A rejected leaf (NaN) rules out our
+        action (-10); a column with no valid leaf scores 0."""
+        scores, values = [], []
         for m, theirs in per_sample:
             bad_col = np.all(np.isnan(m), axis=0)
             m = np.where(bad_col[None, :], 0.0, m)
@@ -382,14 +443,41 @@ class SearchPolicy(TorchPolicy):
             else:
                 q = np.exp(np.array([t[2] for t in theirs]))  # type: ignore[index]
                 q = q / q.sum()
+            values.append(m @ q)
             if m.shape[1] == 1 or self.mode == "prior":
-                scores.append(m @ q)
+                scores.append(values[-1])
             elif self.mode == "maximin":
                 scores.append(m.min(axis=1))
             else:
                 x, _ = solve_zero_sum(m)
                 scores.append(x)
-        return int(np.argmax(np.mean(scores, axis=0)))
+        return np.mean(scores, axis=0), np.mean(values, axis=0)
+
+    def _step_record(self, obs: Dict[str, np.ndarray], n: int, d: Decision, cands: List[Joint],
+                     scores: Optional[np.ndarray], values: Optional[np.ndarray], played: int) -> Dict[str, np.ndarray]:
+        """One decision for training (see champions_rl.distill): the observation, masks,
+        up to `n_candidates` candidates with search scores (NaN padding), the action played.
+        `target` is False where the search had nothing to choose (the step still feeds
+        the memory)."""
+        c = self.n_candidates
+        cand = np.zeros((c, 2), dtype=np.int64)
+        score = np.full(c, np.nan, dtype=np.float32)
+        value = np.full(c, np.nan, dtype=np.float32)
+        k = min(len(cands), c)
+        cand[:k] = [(a1, a2) for a1, a2, _ in cands[:k]]
+        if scores is not None:
+            score[:k], value[:k] = scores[:k], values[:k]  # type: ignore[index]
+        mask = d.mask
+        a1, a2 = cands[played][0], cands[played][1]
+        step = {key: v[n] for key, v in obs.items()}
+        step.update(mask1=mask.masks[0], mask2_raw=mask.masks[1],  # type: ignore[union-attr]
+                    exclusive=np.bool_(mask.pass_exclusive),  # type: ignore[union-attr]
+                    mask2=joint_mask2(mask.masks[1][None], np.array([a1]),  # type: ignore[union-attr]
+                                      np.array([mask.pass_exclusive]))[0],  # type: ignore[union-attr]
+                    a1=np.int64(a1), a2=np.int64(a2), cand=cand, cand_score=score, cand_value=value,
+                    n_cand=np.int64(k), played=np.int64(played), target=np.bool_(scores is not None),
+                    turn=np.int64(d.turn))
+        return step
 
 
 class _RequestView:
