@@ -79,8 +79,8 @@ function startBattle(cmd) {
 // A side without a choice ("p2" missing or null) is not asked (it is waiting).
 // -> {"id","leaves":[{"p1":"<lines p1 sees>","p2":"...","ended","winner","ok"}, ...]}
 // `ok` is false when the copy rejected a choice.
-// A leaf with "snapshot":"<key>" starts from a copy stored by `prepare` instead of the
-// live battle.
+// A leaf with "snapshot":"<key>" starts from a copy stored by `prepare` (or by an earlier
+// leaf's "save") instead of the live battle.
 function search(cmd) {
 	const entry = battles.get(cmd.id);
 	if (!entry) throw new Error(`unknown battle ${cmd.id}`);
@@ -121,6 +121,12 @@ function search(cmd) {
 			leaves.push({ p1: '', p2: '', ended: false, winner: '', ok: false, error: String(err) });
 			copy.destroy();
 			continue;
+		}
+		// "save":"<key>": keep the position after this turn for later leaves ("snapshot":"<key>"),
+		// e.g. a second turn of lookahead. Cleared with the other snapshots on the next real choice.
+		if (leaf.save && ok && !copy.ended) {
+			if (!entry.snapshots) entry.snapshots = new Map();
+			entry.snapshots.set(leaf.save, JSON.stringify(copy.toJSON()));
 		}
 		leaves.push({ p1: out.p1.join('\n'), p2: out.p2.join('\n'), ended: copy.ended,
 			winner: copy.winner || '', ok });

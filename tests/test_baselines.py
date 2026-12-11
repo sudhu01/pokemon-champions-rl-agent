@@ -154,3 +154,20 @@ def test_suite_replays_identically(teams):
             w.close()
     assert first.pair_scores == second.pair_scores
     assert (first.wins, first.losses, first.ties) == (second.wins, second.losses, second.ties)
+
+
+@needs_sim
+def test_suite_slices_replay_the_full_suite(teams):
+    # RandomPolicy's dice are keyed on the battle id, so this only holds if slices keep
+    # the full suite's battle ids.
+    suite = EvalSuite.build(teams, n=12, seed=7)
+    workers = [SimWorker()]
+    try:
+        full = evaluate(suite, RandomPolicy(seed=1), RandomPolicy(seed=2), workers)
+        parts = [evaluate(suite.slice(a, b), RandomPolicy(seed=1), RandomPolicy(seed=2), workers)
+                 for a, b in ((0, 5), (5, 12))]
+    finally:
+        for w in workers:
+            w.close()
+    assert suite.slice(5, 12).offset == 5
+    assert full.pair_scores == parts[0].pair_scores + parts[1].pair_scores

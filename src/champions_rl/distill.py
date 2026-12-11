@@ -22,6 +22,7 @@ Minibatches are whole trajectories, so the memory replays each battle from the s
 from __future__ import annotations
 
 import json
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -29,10 +30,44 @@ import numpy as np
 import torch
 
 from champions_rl.env.actions import joint_mask2
-from champions_rl.rl.network import CRITIC_KEYS, MEMORY_KEYS, NEG, BattleNet
+from champions_rl.rl.network import CRITIC_KEYS, MEMORY_KEYS, NEG, BattleNet, NetConfig
 
 STEP_KEYS = CRITIC_KEYS + MEMORY_KEYS + ("mask1", "mask2_raw", "exclusive", "mask2", "a1", "a2", "cand",
                                         "cand_score", "cand_value", "n_cand", "played", "target", "turn")
+
+
+# --- student network ---------------------------------------------------------------------
+
+
+def parse_net_overrides(items: Sequence[str]) -> Dict[str, object]:
+    """["d_model=128", "n_layers=4", ...] -> NetConfig field values, typed by the field."""
+    types = {f.name: f.type for f in fields(NetConfig)}
+    out: Dict[str, object] = {}
+    for item in items:
+        key, sep, raw = item.partition("=")
+        if not sep or key not in types:
+            raise ValueError(f"bad --net override {item!r} (fields: {', '.join(types)})")
+        t = types[key] if isinstance(types[key], str) else types[key].__name__
+        if t == "bool":
+            if raw.lower() not in ("true", "false", "1", "0"):
+                raise ValueError(f"{key} needs true/false, got {raw!r}")
+            out[key] = raw.lower() in ("true", "1")
+        else:
+            out[key] = {"int": int, "float": float}.get(t, str)(raw)
+    return out
+
+
+def make_student(base: BattleNet, vocab, overrides: Dict[str, object]) -> BattleNet:
+    """A freshly initialised network with the base's config plus `overrides`, on the same
+    vocabulary, with the base's rare-move map copied (the `move_row` buffers), since with
+    `shared_rare_moves` that map comes from the training set's move frequencies."""
+    cfg = replace(base.cfg, **overrides)
+    student = BattleNet(vocab, cfg)
+    sd, base_sd = student.state_dict(), base.state_dict()
+    for key, value in base_sd.items():
+        if key.endswith("move_row") and key in sd and sd[key].shape == value.shape:
+            sd[key].copy_(value)
+    return student
 
 
 # --- shards -----------------------------------------------------------------------------
@@ -56,7 +91,16 @@ def load_shards(paths: Sequence[Path]) -> Dict[str, np.ndarray]:
     parts = [dict(np.load(p)) for p in paths]
     if not parts:
         raise ValueError("no shards")
-    data = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    # Shards generated with different k have different candidate widths: pad the narrower ones
+    # the way the generator fills unused slots (action 0, NaN scores; `n_cand` marks them invalid).
+    width = max(p["cand"].shape[1] for p in parts)
+    for p in parts:
+        pad = width - p["cand"].shape[1]
+        if pad:
+            p["cand"] = np.pad(p["cand"], ((0, 0), (0, pad), (0, 0)))
+            for k in ("cand_score", "cand_value"):
+                p[k] = np.pad(p[k], ((0, 0), (0, pad)), constant_values=np.nan)
+    data ={k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     return data
 
 
@@ -110,13 +154,13 @@ def policy_outputs(net: BattleNet, mb: Dict[str, torch.Tensor], lengths: torch.T
     lp1 = torch.log_softmax(l1, -1)
     B, C = mb["cand"].shape[:2]
     cand_a1, cand_a2 = mb["cand"][..., 0], mb["cand"][..., 1]
-    rows = torch.arange(B).repeat_interleave(C)
+    rows = torch.arange(B, device=mb["cand"].device).repeat_interleave(C)
     m2 = mb["cand_mask2"].reshape(B * C, -1)
     m2 = torch.where(m2.any(-1, keepdim=True), m2, torch.ones_like(m2))  # padding rows: keep finite
     l2, _ = net.slot_logits(_rows(ctx, rows), 1, m2, h1[rows, cand_a1.reshape(-1)])
     lp2 = torch.log_softmax(l2, -1).reshape(B, C, -1)
     cand_logp = lp1.gather(1, cand_a1) + lp2.gather(2, cand_a2.unsqueeze(-1)).squeeze(-1)
-    r = torch.arange(B)
+    r = torch.arange(B, device=mb["cand"].device)
     l2p, _ = net.slot_logits(ctx, 1, mb["mask2"], h1[r, mb["a1"]])
     return cand_logp, lp1, torch.log_softmax(l2p, -1)
 

@@ -31,6 +31,8 @@ src/champions_rl/
   sim/                 direct simulator bridge: Node workers + poke-env state tracking (+ speed/item evidence)
   env/                 self-play env, action space + masks, observation encoders, belief evidence
   rl/                  battle model: network, action features, PPO, self-play trainer
+  search.py            one- or two-turn lookahead on top of the battle model (SearchPolicy)
+  distill.py           search-distillation shards, targets and losses
 scripts/
   setup_showdown.ps1   clone/build Showdown and export the dex
   start_showdown.ps1   run a local server (watch at http://localhost:8000)
@@ -40,6 +42,11 @@ scripts/
   eval_baselines.py    round robin between the baselines on the evaluation suite
   train_ppo.py         PPO self-play training for the battle model (checkpoint/resume)
   eval_ppo.py          a PPO checkpoint against the baselines on the evaluation suite
+  eval_search.py       search on a checkpoint vs a baseline or head-to-head; sharding, replays
+  merge_evals.py       join the shard files of one sharded eval_search.py run
+  compare_evals.py     paired comparison of two result files on the same suite
+  gen_search_data.py   self-play with search, recorded as distillation shards
+  distill.py           train a student (or only its critic) on distillation shards
   critic_probe.py      is a run's critic undertrained? fits critics offline on frozen-policy games
   scrape_team_sheets.py  download open team sheets from Champions Bo3 replays
   build_set_library.py build the coherent set library from usage stats and team sheets
@@ -310,6 +317,52 @@ Checks (`tests/test_ppo.py`):
 - 40 real battles with 0 illegal choices; the training pass's log-probabilities match the acting pass's to 1e-4.
 - A two-update run that checkpoints, resumes and keeps counting.
 - League snapshots stay playable until their battles end.
+
+## Search and expert iteration
+
+PPO alone plateaued (~48% vs the heuristic), so the battle model is now improved by **expert
+iteration**: play with search on top of the current net, record what the search chose, train the
+net to imitate it, repeat.
+
+**Search** (`SearchPolicy`, `src/champions_rl/search.py`). For each decision: our top-k joint
+actions and the opponent model's top-k (the same net on the opponent's view), every pair played
+for one turn on copies of the battle in the Node worker with `samples` dice seeds, positions scored
+by the result or the critic, and our best response to the opponent model played (`mode="prior"`).
+`fair=True` samples the opponent's hidden sets from the set-library belief instead of reading
+them. `depth=2` scores each first-turn position by a second turn of the same kind (the worker's
+`search` op keeps leaf positions with `"save"`); a 3x3 second turn plays as well as 4x4.
+
+**Tools.**
+- `eval_search.py CKPT --fair --k-ours 4 --k-theirs 4 --samples 4 [--depth 2 --k2-ours 3 --k2-theirs 3]`
+  plays against a baseline; `--against-depth D [--against CKPT2]` plays head-to-head against a
+  searcher instead; `--shard START:END` plays part of the suite with the full run's battle ids
+  (search is serial per process, so shard across cores and join with `merge_evals.py`);
+  `--replays N --replay-names A,B` writes Showdown replay pages; `--critic CKPT` scores leaves
+  with another net's value head.
+- `gen_search_data.py CKPT --explore 1 --play-temp 0.05 --explore-turns 2 [--depth 2 ...]` records
+  self-play with search. Shards from different k (candidate widths) can be mixed in training.
+- `distill.py BASE --data DIRS --target search --temp 0.005 --anchor 0` trains the student;
+  `--value-only` trains only the critic (the policy stays bit-identical).
+
+**Results** (n1000 sheet suite vs the heuristic, both seats; ±~1.8; paired differences count when
+more than 2x their interval). Each round fine-tunes the previous net on ~520k decisions of search
+data generated with it.
+
+| net | data from | plain | one-turn search |
+|---|---|---|---|
+| PPO cpu6 | - | 51% (n200) | 62.9% |
+| round 1, 64x2 | search on cpu6 | 53.8% | 68.5% |
+| round 2 | search on round 1 | 60.0% | 71.2% |
+| round 3 | k6x6 search on round 2 | 63.9% | 71.8% |
+| round 4 (d4+d5) | two-turn search on round 3 | 66.1% | 73.2% |
+
+- Two-turn search: 74.7% vs the heuristic and **54.3% ± 1.7 head-to-head against one-turn search**
+  (same net), the clearest gain found. Round 4 vs round 3 head-to-head: 52.6% ± 1.7 (one-turn),
+  53.1% ± 1.7 (two-turn).
+- No gain from: bigger nets (128x4, 256x4) under search, a wider search (k6x6), or retraining the
+  critic on more data or deeper-search targets (≤ +1.6 head-to-head).
+- In head-to-heads 69-88% of matchups split one game each way: with uniformly random team-preview
+  picks (used everywhere so far), the teams decide most games. Next: the selection model.
 
 ## Switching regulation
 

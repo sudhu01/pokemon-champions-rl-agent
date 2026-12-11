@@ -1,4 +1,9 @@
-"""One-turn lookahead on top of a trained battle model (evaluation only, for now).
+"""One- or two-turn lookahead on top of a trained battle model.
+
+With depth=2, step 3 scores each first-turn position by a second turn of the same kind
+instead of the critic: both sides' top candidates from their own views, played once each
+with that sample's dice, scored by result or critic, our best response to the opponent model
+(`SearchPolicy._second_turn`).
 
 For each decision, `SearchPolicy`:
 1. takes our K most likely joint actions (slot 1, slot 2) under the policy network, and
@@ -115,10 +120,10 @@ def _waiting(view: TrackedBattle) -> bool:
 
 
 class _Leaf:
-    __slots__ = ("d", "i", "j", "s", "value", "persp")
+    __slots__ = ("d", "i", "j", "s", "value", "persp", "key")
 
-    def __init__(self, d: int, i: int, j: int, s: int):
-        self.d, self.i, self.j, self.s = d, i, j, s
+    def __init__(self, d: int, i: int, j: int, s: int, key: str = ""):
+        self.d, self.i, self.j, self.s, self.key = d, i, j, s, key
         self.value: Optional[float] = None
         self.persp: List[Tuple[int, float]] = []  # (index into the critic batch, sign)
 
@@ -161,8 +166,15 @@ class SearchPolicy(TorchPolicy):
 
     def __init__(self, net: BattleNet, encoder: Any, featurizer: Any, k_ours: int = 4, k_theirs: int = 4,
                  samples: int = 2, mode: str = "prior", seed: int = 0, fair: bool = False, explore: int = 0,
-                 play_temp: float = 0.0, explore_turns: int = 0, record: bool = False):
+                 play_temp: float = 0.0, explore_turns: int = 0, record: bool = False,
+                 critic: Optional[Tuple[BattleNet, Any]] = None, depth: int = 1,
+                 k2_ours: Optional[int] = None, k2_theirs: Optional[int] = None):
+        """critic: (net, encoder) whose value head scores the leaves instead of `net`'s, to
+        separate what the candidates/opponent model contribute from what the critic does.
+        depth=2: look two turns ahead (see `_second_turn`), with k2_ours x k2_theirs
+        candidates on the second turn (default: k_ours x k_theirs)."""
         super().__init__(net, encoder, featurizer, greedy=True, seed=seed)
+        self.critic_net, self.critic_encoder = critic if critic is not None else (net, encoder)
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         self.fair = fair
@@ -170,13 +182,18 @@ class SearchPolicy(TorchPolicy):
         if fair and not coherent(self.belief):
             raise ValueError("fair search samples opponent sets from the set-library belief (LibraryBelief)")
         self.k_ours, self.k_theirs, self.samples, self.mode, self.seed = k_ours, k_theirs, samples, mode, seed
+        if depth not in (1, 2):
+            raise ValueError("depth must be 1 or 2")
+        self.depth = depth
+        self.k2_ours = k_ours if k2_ours is None else k2_ours
+        self.k2_theirs = k_theirs if k2_theirs is None else k2_theirs
         self.explore, self.play_temp, self.explore_turns, self.record = explore, play_temp, explore_turns, record
         self.rng = random.Random(seed)
         self.last_steps: List[Dict[str, np.ndarray]] = []
         self.rejections: List[Dict[str, Any]] = []  # the first rejected leaves, for debugging
         self.stats = {"decisions": 0, "leaves": 0, "changed": 0, "rejected": 0, "seconds": 0.0,
                       "sim_seconds": 0.0, "value_seconds": 0.0, "forced": 0, "failed_samples": 0,
-                      "explored_best": 0, "sampled_play": 0}
+                      "explored_best": 0, "sampled_play": 0, "leaves2": 0, "rejected2": 0}
 
     @property
     def n_candidates(self) -> int:
@@ -222,8 +239,8 @@ class SearchPolicy(TorchPolicy):
     def _values(self, views: List[_View]) -> np.ndarray:
         out = []
         for i in range(0, len(views), 512):
-            obs = self.encoder.encode_batch(views[i:i + 512], critic=True)
-            out.append(self.net.value(to_tensors(obs, VALUE_KEYS, self.device)).numpy())
+            obs = self.critic_encoder.encode_batch(views[i:i + 512], critic=True)
+            out.append(self.critic_net.value(to_tensors(obs, VALUE_KEYS, self.device)).numpy())
         return np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
 
     # --- the policy -------------------------------------------------------------------
@@ -342,8 +359,11 @@ class SearchPolicy(TorchPolicy):
                             leaf[other] = to_choice(o.mask, t[0], t[1])  # type: ignore[union-attr]
                         if self.fair:
                             leaf["snapshot"] = f"{d.side}s{s}"  # per side: both may search the same battle at once
+                        key = ""
+                        if self.depth == 2:
+                            key = leaf["save"] = f"{d.side}L{len(mine)}"
                         spec.append(leaf)
-                        mine.append(_Leaf(n, i, j, s))
+                        mine.append(_Leaf(n, i, j, s, key))
             w = commands.setdefault(id(d.worker), (d.worker, [], []))
             w[1].append({"op": "search", "id": d.battle_id, "leaves": spec})
             w[2].append(mine)
@@ -351,6 +371,7 @@ class SearchPolicy(TorchPolicy):
 
         t_sim = time.perf_counter()
         views: List[_View] = []
+        pending: Dict[int, List[Tuple[_Leaf, TrackedBattle, TrackedBattle]]] = {}
         for worker, cmds, groups in commands.values():
             for resp, cmd, group in zip(worker.request(cmds), cmds, groups):
                 for leaf, out, leaf_spec in zip(group, resp["leaves"], cmd["leaves"]):
@@ -372,12 +393,17 @@ class SearchPolicy(TorchPolicy):
                     us, them = clone_view(d.view), clone_view(d.other_view)
                     feed_protocol(us, out[d.side])
                     feed_protocol(them, out[other])
+                    if self.depth == 2 and (not _waiting(us) or not _waiting(them)):
+                        pending.setdefault(leaf.d, []).append((leaf, us, them))
+                        continue
                     if not _waiting(us):
                         leaf.persp.append((len(views), 1.0))
                         views.append(_View(us, them))
                     if not _waiting(them):
                         leaf.persp.append((len(views), -1.0))
                         views.append(_View(them, us))
+        for n, items in pending.items():
+            self._second_turn(decisions[n], items)
         t_val = time.perf_counter()
         values = self._values(views)
         for leaf in leaves:
@@ -427,6 +453,110 @@ class SearchPolicy(TorchPolicy):
         self.stats["value_seconds"] += t_end - t_val
         self.stats["seconds"] += time.perf_counter() - t0
         return actions
+
+    # --- second turn (depth=2) -----------------------------------------------------------
+
+    def _side_decision(self, d: Decision, side: str, view: TrackedBattle, other_view: TrackedBattle) -> Optional[Decision]:
+        if _waiting(view):
+            return None
+        req = view.last_request
+        alive = [m is not None for m in view.opponent_active_pokemon] if view.opponent_role else [True, True]
+        mask = build_mask(req, alive)
+        kind = Kind.SWITCH if req.get("forceSwitch") else Kind.MOVE
+        return Decision(d.battle_id, side, kind, view, other_view, mask, view.turn, worker=d.worker)
+
+    def _candidates(self, decs: List[Optional[Decision]], k: int) -> List[List[Tuple[Optional[str], float]]]:
+        """Per decision: up to k (choice, log P) under the network (memoryless, on that side's
+        own view); [(None, 0)] for a side that isn't asked, [("default", 0)] for no legal action."""
+        out: List[List[Tuple[Optional[str], float]]] = [[(None, 0.0)] for _ in decs]
+        real = [t for t, x in enumerate(decs) if x is not None and not x.mask.auto]  # type: ignore[union-attr]
+        for t, x in enumerate(decs):
+            if x is not None and x.mask.auto:  # type: ignore[union-attr]
+                out[t] = [("default", 0.0)]
+        for start in range(0, len(real), 256):
+            idx = real[start:start + 256]
+            batch = [decs[t] for t in idx]
+            for t, joints in zip(idx, top_joint(self.net, self._their_context(batch), batch, k)):  # type: ignore[arg-type]
+                out[t] = [(to_choice(decs[t].mask, a1, a2), lp) for a1, a2, lp in joints]  # type: ignore[union-attr]
+        return out
+
+    def _second_turn(self, d: Decision, items: List[Tuple["_Leaf", TrackedBattle, TrackedBattle]],
+                     chunk: int = 16) -> None:
+        """Values the first-turn leaves `items` of decision `d` by a second turn of lookahead.
+        From each leaf's position (stored by the worker under the leaf's key), both sides
+        propose their top candidates from their own view (the opponent from the sampled copy's
+        request in fair mode), every pair is played once with that sample's second-turn dice
+        (shared by all pairs, so the comparison is paired), and the resulting positions are
+        scored like first-turn leaves (result or critic). The leaf's value is our best
+        response to the opponent model over that table ("prior"). Chunked to bound memory."""
+        other = "p2" if d.side == "p1" else "p1"
+        names = {d.side: d.view.player_username, other: d.other_view.player_username}
+        key = f"{self.seed}|t2|{d.battle_id}|{d.side}|{d.turn}|{(d.request or {}).get('rqid')}"
+        rng = random.Random(zlib.crc32(key.encode()))
+        seeds2 = [random_seed(rng) for _ in range(self.samples)]
+        for c0 in range(0, len(items), chunk):
+            part = items[c0:c0 + chunk]
+            ours = self._candidates([self._side_decision(d, d.side, us, them) for _, us, them in part], self.k2_ours)
+            theirs = self._candidates([self._side_decision(d, other, them, us) for _, us, them in part], self.k2_theirs)
+            spec: List[Dict[str, Any]] = []
+            where: List[Tuple[int, int, int]] = []
+            for t, (leaf, _, _) in enumerate(part):
+                for i, (mine, _) in enumerate(ours[t]):
+                    for j, (yours, _) in enumerate(theirs[t]):
+                        s: Dict[str, Any] = {"snapshot": leaf.key, "seed": seeds2[leaf.s]}
+                        if mine is not None:
+                            s[d.side] = mine
+                        if yours is not None:
+                            s[other] = yours
+                        spec.append(s)
+                        where.append((t, i, j))
+            resp = d.worker.request([{"op": "search", "id": d.battle_id, "leaves": spec}])[0]  # type: ignore[union-attr]
+            if "leaves" not in resp:
+                raise RuntimeError(f"second-turn search failed: {resp.get('error')}")
+            tables = [np.full((len(ours[t]), len(theirs[t])), np.nan) for t in range(len(part))]
+            views: List[_View] = []
+            persp: List[Tuple[int, int, int, int, float]] = []
+            for (t, i, j), out in zip(where, resp["leaves"]):
+                if not out["ok"]:
+                    self.stats["rejected2"] += 1
+                    continue
+                if out["ended"]:
+                    winner = out["winner"]
+                    tables[t][i, j] = 0.0 if not winner else (1.0 if winner == names[d.side] else -1.0)
+                    continue
+                us, them = clone_view(part[t][1]), clone_view(part[t][2])
+                try:
+                    feed_protocol(us, out[d.side])
+                    feed_protocol(them, out[other])
+                except ValueError:
+                    # A sampled opponent copy can reveal a Pokémon our tracked view can't hold
+                    # (poke-env: "team already has 4 pokemons"); seen once in ~500k decisions.
+                    self.stats["rejected2"] += 1
+                    continue
+                tables[t][i, j] = 0.0
+                if not _waiting(us):
+                    persp.append((t, i, j, len(views), 1.0))
+                    views.append(_View(us, them))
+                if not _waiting(them):
+                    persp.append((t, i, j, len(views), -1.0))
+                    views.append(_View(them, us))
+            values = self._values(views)
+            sums: Dict[Tuple[int, int, int], List[float]] = {}
+            for t, i, j, v, sign in persp:
+                sums.setdefault((t, i, j), []).append(sign * float(values[v]))
+            for (t, i, j), vs in sums.items():
+                tables[t][i, j] = float(np.mean(vs))
+            self.stats["leaves2"] += len(spec)
+            for t, (leaf, _, _) in enumerate(part):
+                m = tables[t]
+                if np.all(np.isnan(m)):
+                    leaf.value = 0.0
+                    continue
+                m = np.where(np.all(np.isnan(m), axis=0)[None, :], 0.0, m)
+                m = np.where(np.isnan(m), -10.0, m)
+                q = np.exp(np.array([lp for _, lp in theirs[t]]))
+                q = q / q.sum()
+                leaf.value = float((m @ q).max())
 
     def _scores(self, per_sample: List[Tuple[np.ndarray, List[Optional[Joint]]]]) -> Tuple[np.ndarray, np.ndarray]:
         """Per our candidate, from each sample's payoff table [ours, theirs] averaged over

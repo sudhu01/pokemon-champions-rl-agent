@@ -42,6 +42,7 @@ class Matchup:
 class EvalSuite:
     matchups: List[Matchup]
     name: str = ""
+    offset: int = 0  # index of the first matchup in the suite this one was sliced from
 
     @classmethod
     def build(cls, teams: Sequence[str], n: int = 500, seed: int = 0, name: str = "") -> "EvalSuite":
@@ -58,6 +59,11 @@ class EvalSuite:
 
     def __len__(self) -> int:
         return len(self.matchups)
+
+    def slice(self, start: int, end: int) -> "EvalSuite":
+        """Matchups [start, end) of this suite. They play under their battle ids in the full
+        suite, so they replay the same battles as the full suite's run of them."""
+        return EvalSuite(self.matchups[start:end], name=f"{self.name}[{start}:{end}]", offset=self.offset + start)
 
     def fingerprint(self) -> str:
         """Short hash of every team, seed and pick: store it next to results."""
@@ -118,21 +124,21 @@ def play_suite(suite: EvalSuite, policies: Dict[str, Policy], workers: Sequence[
     team_iter = iter(m.teams for m in matchups)
 
     def teampreview(view: TrackedBattle) -> int:
-        picks = matchups[_battle_index(view)].picks
+        picks = matchups[_battle_index(view) - suite.offset].picks
         return picks[0] if view.player_role == "p1" else picks[1]
 
     env = SelfPlayEnv(list(workers), lambda: next(team_iter), battles_per_worker=battles_per_worker,
                       max_battles=len(matchups), teampreview=teampreview,
                       seeds=[m.seed for m in matchups], id_prefix=_ID_PREFIX,
-                      export_logs=n_logs)
+                      export_logs=n_logs, id_offset=suite.offset)
     finished = run_policies(env, policies)
     if logs is not None:
         for bid, lines in env.logs.items():
-            logs[int(bid[len(_ID_PREFIX):])] = lines
+            logs[int(bid[len(_ID_PREFIX):]) - suite.offset] = lines
     winners: List[Optional[str]] = [None] * len(matchups)
     turns = [0] * len(matchups)
     for f in finished:
-        i = int(f.battle_id[len(_ID_PREFIX):])
+        i = int(f.battle_id[len(_ID_PREFIX):]) - suite.offset
         winners[i], turns[i] = f.winner, f.turns
     if len(finished) != len(matchups):
         raise RuntimeError(f"{len(finished)} of {len(matchups)} battles finished")

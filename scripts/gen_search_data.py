@@ -56,6 +56,9 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--battles-per-worker", type=int, default=8)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--depth", type=int, default=1, choices=(1, 2), help="turns of lookahead")
+    parser.add_argument("--k2-ours", type=int, default=None, help="second-turn candidates (default --k-ours)")
+    parser.add_argument("--k2-theirs", type=int, default=None, help="(default --k-theirs)")
     args = parser.parse_args()
     keep_awake()
     logging.disable(logging.WARNING)
@@ -70,7 +73,8 @@ def main() -> None:
     update = torch.load(args.checkpoint, weights_only=False).get("update")
     policy = SearchPolicy(base.net, base.encoder, base.featurizer, args.k_ours, args.k_theirs, args.samples,
                           "prior", seed=args.seed, fair=True, explore=args.explore, play_temp=args.play_temp,
-                          explore_turns=args.explore_turns, record=True)
+                          explore_turns=args.explore_turns, record=True, depth=args.depth,
+                          k2_ours=args.k2_ours, k2_theirs=args.k2_theirs)
     out = Path(args.out)
     print(f"{args.checkpoint} (update {update}) | {sampler.size()} training teams, {len(held_out)} held out | "
           f"{args.battles} battles -> {out}", flush=True)

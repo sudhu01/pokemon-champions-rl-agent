@@ -147,6 +147,7 @@ class SelfPlayEnv:
         id_prefix: str = "b",
         seeds: Optional[Iterable[str]] = None,
         export_logs: int = 0,
+        id_offset: int = 0,
     ):
         """
         teams: returns (p1 packed team, p2 packed team) for each new battle.
@@ -158,6 +159,9 @@ class SelfPlayEnv:
             the same battles, which is what the evaluation suite relies on.
         export_logs: keep the omniscient protocol log of the first this-many battles (by
             start order) in `self.logs` (battle id -> lines), e.g. to write replays.
+        id_offset: number battles from here (`{id_prefix}{id_offset + n}`), so a slice of an
+            evaluation suite keeps the battle ids, and with them the seeds keyed on them,
+            of the full suite.
         """
         install_champions_dex()
         self.lanes = [_Lane(w) for w in ([workers] if isinstance(workers, SimWorker) else workers)]
@@ -167,6 +171,7 @@ class SelfPlayEnv:
         self.teampreview = teampreview
         self.format_id = format_id
         self.id_prefix = id_prefix
+        self.id_offset = id_offset
         self.rng = random.Random(seed)
         self._seeds: Optional[Iterator[str]] = iter(seeds) if seeds is not None else None
         self.started = 0
@@ -262,7 +267,7 @@ class SelfPlayEnv:
                 battle_seed = got.seed or battle_seed
             else:
                 p1, p2 = got
-            battle = _Battle(f"{self.id_prefix}{self.started}", battle_seed, self.format_id)
+            battle = _Battle(f"{self.id_prefix}{self.id_offset + self.started}", battle_seed, self.format_id)
             self.started += 1
             lane.live[battle.id] = battle
             if isinstance(got, Matchup):
@@ -303,7 +308,7 @@ class SelfPlayEnv:
                                               self.matchups.pop(battle.id, None)))
                 self.stats["finished"] += 1
                 del lane.live[battle.id]
-                index = int(battle.id[len(self.id_prefix):])
+                index = int(battle.id[len(self.id_prefix):]) - self.id_offset
                 op = "export" if index < self.export_logs else "close"
                 lane.outbox.append({"op": op, "id": battle.id})
                 self._top_up(lane)

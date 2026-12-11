@@ -101,3 +101,59 @@ def test_recorded_search_shard_replays_and_trains(tmp_path):
     (out["policy_loss"] + out["value_loss"]).backward()
     opt.step()
     assert all(torch.isfinite(v).all() for v in out.values())
+
+
+def test_widened_student_keeps_rare_moves_and_loads(tmp_path):
+    from champions_rl.config import FORMAT_ID
+    from champions_rl.distill import make_student, parse_net_overrides
+    from champions_rl.rl.network import NetConfig
+    from champions_rl.rl.trainer import load_policy
+
+    vocab = default_vocab()
+    base = BattleNet(vocab, NetConfig(shared_rare_moves=True))
+    base.set_rare_moves([3, 5, 7])
+    overrides = parse_net_overrides(["d_model=96", "n_layers=3", "d_ff=192", "head_hidden=96", "memory=96"])
+    assert overrides == {"d_model": 96, "n_layers": 3, "d_ff": 192, "head_hidden": 96, "memory": 96}
+    with pytest.raises(ValueError):
+        parse_net_overrides(["width=3"])
+    student = make_student(base, vocab, overrides)
+    assert student.cfg.d_model == 96 and student.cfg.shared_rare_moves
+    rows = {k: v for k, v in student.state_dict().items() if k.endswith("move_row")}
+    assert rows and all(torch.equal(v, base.state_dict()[k]) for k, v in rows.items())
+    assert sum(p.numel() for p in student.parameters()) > sum(p.numel() for p in base.parameters())
+    # Saved the way scripts/distill.py saves (the student's own config), it loads.
+    path = tmp_path / "student.pt"
+    torch.save({"net": student.state_dict(), "net_config": student.cfg.to_dict(), "update": "0+d1", "obs": {},
+                "vocab_fingerprint": vocab.fingerprint, "format": FORMAT_ID}, path)
+    loaded = load_policy(path).net
+    assert loaded.cfg == student.cfg
+    assert all(torch.equal(v, student.state_dict()[k]) for k, v in loaded.state_dict().items())
+
+
+def test_two_turn_search_plays_both_sides():
+    """depth=2 on both sides of the same battles (fair): the worker keeps each side's
+    first-turn positions apart, every second-turn leaf is accepted, and both turns count."""
+    logging.disable(logging.WARNING)
+    belief = _belief()
+    if belief is None or not hasattr(belief, "sample_set"):
+        pytest.skip("needs the set-library belief")
+    torch.manual_seed(0)
+    vocab = default_vocab()
+    net = BattleNet(vocab).eval()
+    policy = SearchPolicy(net, ObsEncoder(vocab, belief=belief), ActionFeaturizer(belief=belief), k_ours=2,
+                          k_theirs=2, samples=1, fair=True, depth=2)
+    teams = load_packed_teams(POOL)
+    rng = random.Random(0)
+    env = SelfPlayEnv([SimWorker()], lambda: tuple(rng.sample(teams, 2)), battles_per_worker=1, max_battles=1, seed=0)
+    try:
+        while not env.done:
+            batch = env.recv()
+            for f in batch.finished:
+                policy.forget(f.battle_id)
+            if batch.decisions:
+                env.send(batch, policy(batch.decisions))
+    finally:
+        env.close()
+    assert policy.stats["rejected"] == 0 and policy.stats["rejected2"] == 0
+    assert policy.stats["leaves2"] > policy.stats["leaves"]
+    assert env.stats["invalid"] == 0
